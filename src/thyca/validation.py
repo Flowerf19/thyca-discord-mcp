@@ -9,8 +9,6 @@ import urllib.parse
 from datetime import date as _date
 from typing import Any
 
-from validate import is_strict_positive_int as _is_strict_positive_int
-
 from .errors import ThycaBusyError, ThycaPreconditionError, ThycaProtocolError
 
 # Authoritative SID grammar, composed from the installed native store
@@ -40,10 +38,6 @@ ARG_STATUS = "status"
 NO_REPLY_REASONS = frozenset({"no_reply_needed", "missing_context"})
 NO_REPLY_STATUS_DECLARED = "declared"
 
-# Exact Discord jump URL, not a substring search.
-_JUMP_RE = re.compile(r"^https://discord\.com/channels/(\d+)/(\d+)/(\d+)$")
-
-_ERROR_KINDS = frozenset({"llm_error", "chat_unavailable"})
 _ROLES = frozenset({"user", "assistant", "tool", "system"})
 
 
@@ -166,28 +160,6 @@ def _validate_expected_title(expected_title: str | None) -> str | None:
     if not isinstance(expected_title, str) or len(expected_title) > TITLE_EXPECTED_MAX:
         raise ThycaPreconditionError(field="expected_title", reason="local_validation")
     return expected_title
-
-
-def _as_discord_id(value: Any) -> int | None:
-    """Coerce native JSON IDs (int or digit-string) to int, else None.
-
-    Used only for data already returned by native. Never raises, never
-    returns raw text.
-    """
-    if _is_strict_positive_int(value):
-        return value
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, str):
-        text = value.strip()
-        if text.isdigit():
-            try:
-                parsed = int(text)
-            except ValueError:
-                return None
-            if parsed > 0:
-                return parsed
-    return None
 
 
 def _turn_slice_counts(messages: list[dict]) -> tuple[int, list[int], int | None]:

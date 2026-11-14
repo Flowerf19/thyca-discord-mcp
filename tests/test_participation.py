@@ -27,7 +27,7 @@ import copy
 import pytest
 
 from conversation import project_conversation_state
-from jev import JEV_MODEL, JevDecision, JevError
+from decision import DECISION_MODEL, DecisionResult, DecisionError
 from participation import (
     ParticipationError,
     ParticipationLedger,
@@ -103,9 +103,9 @@ class FakeAdapter:
         return await self._fn(state)
 
 
-def success_fn(*, usage=None, participation="respond", model=JEV_MODEL):
+def success_fn(*, usage=None, participation="respond", model=DECISION_MODEL):
     async def _fn(seen):
-        return JevDecision(
+        return DecisionResult(
             answers=copy.deepcopy(perfect_answers(participation=participation)),
             usage=dict(usage or {"input_tokens": 1000, "output_tokens": 5}),
             model=model,
@@ -257,7 +257,7 @@ def test_crashed_pending_gets_exactly_one_retry(tmp_path):
     ).hexdigest()
     # Simulate the crash: pending marker committed, resolve never ran.
     with Store.open(db) as store:
-        store.insert_jev_pending(
+        store.insert_decision_pending(
             CHANNEL,
             100,
             context_sha256=fingerprint,
@@ -299,7 +299,7 @@ def test_generic_adapter_crash_resolves_failed_unknown_job_stays_queued(tmp_path
             )
         )
     with Store.open(db) as store:
-        assert store.get_jev(CHANNEL, 100)["status"] == "failed_unknown"
+        assert store.get_decision(CHANNEL, 100)["status"] == "failed_unknown"
     # Hmm: a generic first-attempt failure resolves failed_unknown directly
     # (the attempt ran to completion inside this process). The retry path
     # applies to a *crashed pending* (attempt interrupted before resolve).
@@ -321,7 +321,7 @@ def test_retry_path_second_unknown_is_observe(tmp_path):
         _json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     with Store.open(db) as store:
-        store.insert_jev_pending(
+        store.insert_decision_pending(
             CHANNEL,
             100,
             context_sha256=fingerprint,
@@ -363,7 +363,7 @@ def test_attempts_two_pending_never_pays_again(tmp_path):
     # Simulate: the retry ran and crashed before resolving (attempts == 2,
     # still pending) -- rewrite the row to that shape via the store.
     with Store.open(db) as store:
-        row = store.get_jev(CHANNEL, 100)
+        row = store.get_decision(CHANNEL, 100)
         assert row["status"] == "failed_unknown"  # first crash resolved unknown
     # Fresh crash-pending at attempts == 2: craft directly.
     seed_db(db, mid=200)
@@ -376,7 +376,7 @@ def test_attempts_two_pending_never_pays_again(tmp_path):
         _json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     with Store.open(db) as store:
-        store.insert_jev_pending(
+        store.insert_decision_pending(
             CHANNEL,
             200,
             context_sha256=fingerprint,
@@ -384,7 +384,7 @@ def test_attempts_two_pending_never_pays_again(tmp_path):
             author_uid=AUTHOR,
             attempted_day=DAY,
         )
-        store.bump_jev_retry(
+        store.bump_decision_retry(
             CHANNEL,
             200,
             old_attempt_id="att1",
@@ -414,7 +414,7 @@ def test_known_failure_never_retries_but_never_blocks_others(tmp_path):
     seed_db(db)
     seed_db(db, mid=200)
     ledger = make_ledger(db)
-    known = JevError(kind="validation", unknown_billing=False)
+    known = DecisionError(kind="validation", unknown_billing=False)
     with pytest.raises(ParticipationPending) as exc_info:
         asyncio.run(
             ledger.classify(
@@ -456,7 +456,7 @@ def test_unknown_failure_blocks_new_but_cache_still_returns(tmp_path):
     seed_db(db)
     seed_db(db, mid=200)
     ledger = make_ledger(db)
-    unknown = JevError(kind="timeout", unknown_billing=True)
+    unknown = DecisionError(kind="timeout", unknown_billing=True)
     with pytest.raises(ParticipationPending) as exc_info:
         asyncio.run(
             ledger.classify(
@@ -515,7 +515,7 @@ def test_decided_cache_returns_despite_global_block(tmp_path):
     with pytest.raises(ParticipationPending):
         asyncio.run(
             ledger.classify(
-                FakeAdapter(raising_fn(JevError(kind="timeout", unknown_billing=True))),
+                FakeAdapter(raising_fn(DecisionError(kind="timeout", unknown_billing=True))),
                 make_state(mid=200),
                 channel_id=CHANNEL,
                 message_id=200,
@@ -535,7 +535,7 @@ def test_unknown_with_usage_keeps_lower_bound_cost(tmp_path):
     db = tmp_path / "state.db"
     seed_db(db)
     ledger = make_ledger(db)
-    exc = JevError(
+    exc = DecisionError(
         kind="timeout", unknown_billing=True, usage={"input_tokens": 1_000_000, "output_tokens": 0}
     )
     with pytest.raises(ParticipationPending):
@@ -555,7 +555,7 @@ def test_known_zero_cost_failure(tmp_path):
     db = tmp_path / "state.db"
     seed_db(db)
     ledger = make_ledger(db)
-    exc = JevError(kind="auth", unknown_billing=False)
+    exc = DecisionError(kind="auth", unknown_billing=False)
     with pytest.raises(ParticipationPending) as exc_info:
         asyncio.run(
             ledger.classify(
@@ -604,7 +604,7 @@ def test_cancellation_first_attempt_fails_unknown_and_propagates(tmp_path):
             )
         )
     with Store.open(db) as store:
-        assert store.get_jev(CHANNEL, 100)["status"] == "failed_unknown"
+        assert store.get_decision(CHANNEL, 100)["status"] == "failed_unknown"
     adapter = FakeAdapter(success_fn())
     with pytest.raises(ParticipationPending) as exc_info:
         asyncio.run(
@@ -760,7 +760,7 @@ def _pending_row(db, ch, mid, *, author=AUTHOR, day=DAY, fp=None, attempt="att1"
             ).encode()
         ).hexdigest()
     with Store.open(db) as store:
-        return store.insert_jev_pending(
+        return store.insert_decision_pending(
             ch,
             mid,
             context_sha256=fp,
@@ -781,7 +781,7 @@ def test_d1_retry_fires_despite_unrelated_failed_unknown(tmp_path):
     with pytest.raises(ParticipationPending):
         asyncio.run(
             ledger.classify(
-                FakeAdapter(raising_fn(JevError(kind="timeout", unknown_billing=True))),
+                FakeAdapter(raising_fn(DecisionError(kind="timeout", unknown_billing=True))),
                 make_state(mid=200),
                 channel_id=CHANNEL,
                 message_id=200,
@@ -822,7 +822,7 @@ def test_d3_terminal_observe_keeps_retry_usage_and_cost(tmp_path):
     _pending_row(db, CHANNEL, 100)
     ledger = make_ledger(db)
     usage = {"input_tokens": 1_000_000, "output_tokens": 7}
-    exc = JevError(kind="timeout", unknown_billing=True, usage=dict(usage))
+    exc = DecisionError(kind="timeout", unknown_billing=True, usage=dict(usage))
     adapter = FakeAdapter(raising_fn(exc))
     record = asyncio.run(
         ledger.classify(
@@ -871,7 +871,7 @@ def test_d5_attempts_two_observes_despite_fingerprint_drift(tmp_path):
     seed_db(db)
     _pending_row(db, CHANNEL, 100)
     with Store.open(db) as store:
-        store.bump_jev_retry(
+        store.bump_decision_retry(
             CHANNEL,
             100,
             old_attempt_id="att1",
@@ -904,6 +904,6 @@ def test_d5_first_retry_never_pays_on_drift(tmp_path):
     assert exc_info.value.reason is ParticipationReason.CONTEXT_MISMATCH
     assert adapter.calls == 0  # deferred: no payment, no resolution
     with Store.open(db) as store:
-        row = store.get_jev(CHANNEL, 100)
+        row = store.get_decision(CHANNEL, 100)
         assert row["status"] == "pending"
         assert row["attempts"] == 1

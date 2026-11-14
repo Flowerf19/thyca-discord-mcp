@@ -8,12 +8,12 @@ from typing import Any
 
 from .contract import _safe_model_or_none, validate_usage
 from .types import (
-    JEV_BASE_URL,
-    JEV_MODEL,
-    JEV_TIMEOUT,
-    JevDataError,
-    JevError,
-    JevProviderResult,
+    DECISION_BASE_URL,
+    DECISION_MODEL,
+    DECISION_TIMEOUT,
+    DecisionDataError,
+    DecisionError,
+    DecisionProviderResult,
     ProviderCallable,
 )
 
@@ -37,7 +37,7 @@ def _plain_sdk_answer(ans: object) -> dict:
         return entry
     if kind == "noul":
         return {"type": "noul", "noul": getattr(ans, "noul", None)}
-    raise JevError("validation", detail="unsupported answer type")
+    raise DecisionError("validation", detail="unsupported answer type")
 
 
 def _plain_sdk_usage(usage: object) -> dict:
@@ -49,7 +49,7 @@ def _plain_sdk_usage(usage: object) -> dict:
     }
 
 
-def _classify_sdk_error(exc: BaseException) -> JevError:
+def _classify_sdk_error(exc: BaseException) -> DecisionError:
     if not isinstance(exc, Exception):
         raise exc  # never convert cancellation/interrupt into a provider error
     name = type(exc).__name__
@@ -60,14 +60,14 @@ def _classify_sdk_error(exc: BaseException) -> JevError:
         status = None
     lowered = name.lower()
     if "auth" in lowered or "credential" in lowered or status == 401:
-        return JevError("auth", status=status, detail=name)
+        return DecisionError("auth", status=status, detail=name)
     if "timeout" in lowered:
-        return JevError("timeout", status=status, detail=name)
+        return DecisionError("timeout", status=status, detail=name)
     if status == 422:
-        return JevError("validation", status=status, detail=name)
+        return DecisionError("validation", status=status, detail=name)
     if "rate" in lowered or "limit" in lowered or status == 429:
-        return JevError("network", status=status, detail=name)
-    return JevError("network", status=status, detail=name)
+        return DecisionError("network", status=status, detail=name)
+    return DecisionError("network", status=status, detail=name)
 
 
 _SDK_LOG_PREFIXES = ("typesafe", "typesafe_sdk", "httpx2", "httpcore2")
@@ -128,7 +128,12 @@ def _silence_unsolicited_sdk_logging() -> None:
             pass
 
 
-def make_sdk_provider(api_key: str) -> ProviderCallable:
+def make_sdk_provider(
+    api_key: str,
+    *,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> ProviderCallable:
     """Build the live provider. Imports the SDK lazily; exactly zero retries.
 
     Exact pinned interface only (typesafe-sdk 0.7.2, verified research):
@@ -136,15 +141,19 @@ def make_sdk_provider(api_key: str) -> ProviderCallable:
     ``RetryPolicy(max_retries=0)`` and ``timeout=10.0``, async context, and
     ``system_one(state, questions)``. Any missing/unsupported piece fails
     closed BEFORE any inference; never falls back to retry=None/defaults.
+    ``base_url`` / ``model`` default to the pinned Jev constants when omitted.
     """
     import importlib
+
+    resolved_base_url = base_url or DECISION_BASE_URL
+    resolved_model = model or DECISION_MODEL
 
     _silence_unsolicited_sdk_logging()
     try:
         sdk = importlib.import_module("typesafe_sdk")
     except ImportError:
         # No module means no request could have been sent: billing is known.
-        raise JevError("unknown", detail="TypeSafeSDKMissing", unknown_billing=False) from None
+        raise DecisionError("unknown", detail="TypeSafeSDKMissing", unknown_billing=False) from None
     # Override TYPESAFE_LOG_LEVEL applied at SDK import; silence WARNINGs and
     # transport diagnostics that can carry raw provider bodies.
     _silence_unsolicited_sdk_logging()
@@ -154,13 +163,17 @@ def make_sdk_provider(api_key: str) -> ProviderCallable:
     choice_cls = getattr(sdk, "Choice", None)
     noul_cls = getattr(sdk, "Noul", None)
     if retry_cls is None or client_cls is None:
-        raise JevError("unknown", detail="UnsupportedSDKInterface", unknown_billing=False) from None
+        raise (
+            DecisionError("unknown", detail="UnsupportedSDKInterface", unknown_billing=False)
+        ) from None
     if choice_cls is None or noul_cls is None:
-        raise JevError("unknown", detail="UnsupportedSDKInterface", unknown_billing=False) from None
+        raise (
+            DecisionError("unknown", detail="UnsupportedSDKInterface", unknown_billing=False)
+        ) from None
     try:
         retry_policy = retry_cls(max_retries=0)
     except Exception as exc:  # fail closed, no fallback
-        raise JevError("unknown", detail=type(exc).__name__, unknown_billing=False) from None
+        raise DecisionError("unknown", detail=type(exc).__name__, unknown_billing=False) from None
 
     def _to_sdk_question(spec: dict) -> Any:
         try:
@@ -168,23 +181,25 @@ def make_sdk_provider(api_key: str) -> ProviderCallable:
                 return noul_cls(instructions=spec.get("instructions"))
             return choice_cls(instructions=spec.get("instructions"), criteria=spec.get("criteria"))
         except Exception as exc:  # preflight, no request sent
-            raise JevError("unknown", detail=type(exc).__name__, unknown_billing=False) from None
+            raise (
+                DecisionError("unknown", detail=type(exc).__name__, unknown_billing=False)
+            ) from None
 
-    async def call(state: dict, questions: dict) -> JevProviderResult:
+    async def call(state: dict, questions: dict) -> DecisionProviderResult:
         started = time.monotonic()
         try:
             client = client_cls(
                 api_key=api_key,
-                base_url=JEV_BASE_URL,
-                model=JEV_MODEL,
+                base_url=resolved_base_url,
+                model=resolved_model,
                 retry=retry_policy,
-                timeout=JEV_TIMEOUT,
+                timeout=DECISION_TIMEOUT,
             )
         except Exception as exc:  # preflight, no request sent
-            raise JevError("auth", detail=type(exc).__name__, unknown_billing=False) from None
+            raise DecisionError("auth", detail=type(exc).__name__, unknown_billing=False) from None
         try:
             sdk_questions = {qid: _to_sdk_question(spec) for qid, spec in questions.items()}
-        except JevError:
+        except DecisionError:
             aclose = getattr(client, "aclose", None)
             if callable(aclose):
                 try:
@@ -193,7 +208,7 @@ def make_sdk_provider(api_key: str) -> ProviderCallable:
                     pass
             raise
         if not hasattr(client, "__aenter__"):
-            raise JevError(
+            raise DecisionError(
                 "unknown", detail="UnsupportedSDKClient", unknown_billing=False
             ) from None
         response = None
@@ -221,11 +236,13 @@ def make_sdk_provider(api_key: str) -> ProviderCallable:
         try:
             usage = _plain_sdk_usage(getattr(response, "usage", None))
         except Exception as exc:  # unreadable usage
-            raise JevError("validation", detail=type(exc).__name__, unknown_billing=True) from None
+            raise (
+                DecisionError("validation", detail=type(exc).__name__, unknown_billing=True)
+            ) from None
         carried_usage: dict | None
         try:
             carried_usage = validate_usage(usage)
-        except JevDataError:
+        except DecisionDataError:
             carried_usage = None
         try:
             safe_model = _safe_model_or_none(getattr(response, "model", ""))
@@ -235,13 +252,13 @@ def make_sdk_provider(api_key: str) -> ProviderCallable:
             raw_answers = getattr(response, "answers", None) or {}
             answers = {qid: _plain_sdk_answer(a) for qid, a in dict(raw_answers).items()}
             model = str(getattr(response, "model", "") or "")
-        except JevError as exc:
+        except DecisionError as exc:
             exc.usage = carried_usage
             exc.model = safe_model
             exc.unknown_billing = carried_usage is None
             raise
         except Exception as exc:  # malformed response shape
-            raise JevError(
+            raise DecisionError(
                 "validation",
                 detail=type(exc).__name__,
                 unknown_billing=carried_usage is None,
@@ -249,6 +266,8 @@ def make_sdk_provider(api_key: str) -> ProviderCallable:
                 model=safe_model,
             ) from None
         # No answer/model validation here; decide() owns usage-first accounting.
-        return JevProviderResult(answers=answers, usage=usage, model=model, latency_ms=latency_ms)
+        return DecisionProviderResult(
+            answers=answers, usage=usage, model=model, latency_ms=latency_ms
+        )
 
     return call

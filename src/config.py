@@ -12,7 +12,16 @@ from pathlib import Path
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from decision.types import DECISION_MODEL, DECISION_MODEL_ID_RE
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# Decision-model routing. Provider name → API base URL.
+DECISION_PROVIDERS = {
+    "typesafe": "https://api.typesafe.ai",
+}
+DEFAULT_DECISION_PROVIDER = "typesafe"
+DEFAULT_DECISION_MODEL = DECISION_MODEL
 
 
 def _lexical_path_key(path: Path) -> str:
@@ -43,7 +52,7 @@ class Settings(BaseSettings):
     audit_path: Path = Field(default=PROJECT_ROOT / "audit.jsonl")
     db_path: Path = Field(
         default=PROJECT_ROOT / "state.db",
-        description="SQLite store (outbox in Phase 2a; jobs/Jev follow).",
+        description="SQLite store (outbox in Phase 2a; jobs/decision-model follow).",
     )
     watch_channel_ids: list[int] = Field(
         default_factory=list,
@@ -74,10 +83,19 @@ class Settings(BaseSettings):
         allow_inf_nan=False,
         description="Native recovery poll interval floor. Must be finite and >= 30.",
     )
-    typesafe_api_key: SecretStr | None = Field(
+    decision_provider: str = Field(
+        default=DEFAULT_DECISION_PROVIDER,
+        description="Decision-model provider name (maps to an API base URL).",
+    )
+    decision_model: str = Field(
+        default=DEFAULT_DECISION_MODEL,
+        description="Decision model id (format jev-MAJOR.MINOR.PATCH). "
+        f"Default {DEFAULT_DECISION_MODEL}.",
+    )
+    decision_api_key: SecretStr | None = Field(
         default=None,
-        description="TypeSafe Jev API key for paid classification. Lazy: only read when "
-        "the responder builds its real Jev adapter. Never log or echo.",
+        description="Decision-model API key for paid classification. Lazy: only read when "
+        "the responder builds its real decision adapter. Never log or echo.",
     )
     conversation_max_messages: int = Field(
         default=20,
@@ -126,6 +144,35 @@ class Settings(BaseSettings):
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", stripped):
             raise ValueError("must match the bot id grammar")
         return stripped
+
+    @field_validator("decision_provider", mode="before")
+    @classmethod
+    def _validate_decision_provider(cls, value: object) -> object:
+        if not isinstance(value, str):
+            raise ValueError("must be a provider name string")
+        stripped = value.strip().lower()
+        if stripped not in DECISION_PROVIDERS:
+            allowed = ", ".join(sorted(DECISION_PROVIDERS))
+            raise ValueError(f"must be one of: {allowed}")
+        return stripped
+
+    @field_validator("decision_model", mode="before")
+    @classmethod
+    def _validate_decision_model(cls, value: object) -> object:
+        if not isinstance(value, str):
+            raise ValueError("must be a model id string")
+        stripped = value.strip()
+        if DECISION_MODEL_ID_RE.fullmatch(stripped) is None:
+            raise ValueError(
+                "must be a decision model id jev-MAJOR.MINOR.PATCH "
+                f"(e.g. {DEFAULT_DECISION_MODEL})"
+            )
+        return stripped
+
+    @property
+    def decision_base_url(self) -> str:
+        """Resolved API base URL for the configured decision provider."""
+        return DECISION_PROVIDERS[self.decision_provider]
 
     @model_validator(mode="after")
     def _default_watch_channels(self) -> "Settings":

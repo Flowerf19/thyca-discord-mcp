@@ -1,6 +1,6 @@
 """Jev participation decisions over the single SQLite store.
 
-One ``jev_decisions`` row per ``(channel_id, message_id)`` (PK, FK to the
+One ``decision_decisions`` row per ``(channel_id, message_id)`` (PK, FK to the
 job row). The row carries the spend protocol:
 
 - ``pending`` is inserted BEFORE the paid call; the resolve afterwards is
@@ -17,7 +17,7 @@ job row). The row carries the spend protocol:
 Cost math and the billing-day rule live here (the paid-boundary logic the
 plan keeps): estimated cost is input-tokens only at exactly ``$0.042/1M``;
 per-day cost is reported for observability only -- there is no spend stop.
-Jev SDK response validation stays in :mod:`jev` (untrusted paid
+Jev SDK response validation stays in :mod:`decision` (untrusted paid
 boundary); this module only moves validated values into the store.
 
 No ledger files, no activation markers, no binding dance: a single DB
@@ -40,9 +40,9 @@ from pathlib import Path
 from typing import Any
 
 from conversation import ConversationError, project_conversation_state
-from jev import (
-    JEV_MODEL,
-    JevError,
+from decision import (
+    DECISION_MODEL,
+    DecisionError,
     build_questions,
     validate_answers,
     validate_model_id,
@@ -91,7 +91,7 @@ def _extract_valid_usage(obj: Any) -> dict[str, int] | None:
         return None
 
 
-def _extract_unknown_halt(exc: JevError) -> bool:
+def _extract_unknown_halt(exc: DecisionError) -> bool:
     """True when billing halts unknown; False only on strict ``False``.
 
     Fail-closed: unreadable or non-``False`` flags halt. Never raises.
@@ -111,6 +111,7 @@ class ParticipationLedger:
         db_path: str | Path,
         *,
         day_provider: Callable[[], str] | None = None,
+        expected_model: str = DECISION_MODEL,
     ) -> None:
         self._db_path = Path(db_path)
         if day_provider is None:
@@ -120,6 +121,7 @@ class ParticipationLedger:
         else:
             raise ParticipationError(f"invalid day_provider for {self._db_path}")
         self._day_provider = provider
+        self._expected_model = expected_model
         self._lock = asyncio.Lock()
         self._in_progress: set[tuple[int, int]] = set()
 
@@ -139,14 +141,14 @@ class ParticipationLedger:
         if not _is_strict_positive_int(message_id):
             raise ParticipationError(f"invalid message_id for {self._db_path}")
         with Store.open(self._db_path) as store:
-            return store.get_jev(channel_id, message_id)
+            return store.get_decision(channel_id, message_id)
 
     def summary(self) -> dict[str, Any]:
         """Per-day cost/block flags for today (observability only, no spend stop)."""
         today = self._today()
         with Store.open(self._db_path) as store:
-            cost = store.jev_cost_for_day(today)
-            blocked = store.jev_unknown_blocked()
+            cost = store.decision_cost_for_day(today)
+            blocked = store.decision_unknown_blocked()
         return {
             "today": today,
             "known_cost_today_usd": cost,
@@ -223,7 +225,7 @@ class ParticipationLedger:
     ) -> dict[str, Any]:
         try:
             with Store.open(self._db_path) as store:
-                existing = store.get_jev(channel_id, message_id)
+                existing = store.get_decision(channel_id, message_id)
         except StoreError as exc:
             raise ParticipationError(str(exc)) from None
         if existing is not None:
@@ -234,7 +236,7 @@ class ParticipationLedger:
             if status == "pending" and existing["attempts"] >= 2:
                 try:
                     with Store.open(self._db_path) as store:
-                        return store.mark_jev_observe(channel_id, message_id)
+                        return store.mark_decision_observe(channel_id, message_id)
                 except StoreError as exc:
                     raise ParticipationError(str(exc)) from None
             if existing["author_uid"] != author_uid or existing["context_sha256"] != fingerprint:
@@ -254,7 +256,7 @@ class ParticipationLedger:
             new_attempt_id = uuid.uuid4().hex
             try:
                 with Store.open(self._db_path) as store:
-                    store.bump_jev_retry(
+                    store.bump_decision_retry(
                         channel_id,
                         message_id,
                         old_attempt_id=existing["attempt_id"],
@@ -272,9 +274,9 @@ class ParticipationLedger:
         attempt_id = uuid.uuid4().hex
         try:
             with Store.open(self._db_path) as store:
-                if store.jev_unknown_blocked():
+                if store.decision_unknown_blocked():
                     raise ParticipationPending(ParticipationReason.UNKNOWN_BLOCKED)
-                store.insert_jev_pending(
+                store.insert_decision_pending(
                     channel_id,
                     message_id,
                     context_sha256=fingerprint,
@@ -314,7 +316,7 @@ class ParticipationLedger:
             # itself (never swallow it as a Pending).
             self._persist_unknown(channel_id, message_id, attempt_id, None, retry=retry)
             raise
-        except JevError as exc:
+        except DecisionError as exc:
             known_usage = _extract_valid_usage(exc)
             unknown_halt = _extract_unknown_halt(exc)
             if known_usage is not None:
@@ -343,7 +345,7 @@ class ParticipationLedger:
                 raw_model = getattr(decision, "model", None)
             except Exception:
                 raise ValueError("bad decision") from None
-            model = validate_model_id(raw_model)
+            validate_model_id(raw_model, expected=self._expected_model)
             questions = build_questions(snapshot)
             try:
                 raw_answers = getattr(decision, "answers", None)
@@ -355,14 +357,14 @@ class ParticipationLedger:
                 detached_answers = raw_answers
             answers = validate_answers(questions, detached_answers)
             participation = answers["participation"]["choice"]
-            if participation not in _VALID_PARTICIPATIONS or model != JEV_MODEL:
+            if participation not in _VALID_PARTICIPATIONS:
                 raise ValueError("bad decision")
         except Exception:
             self._resolve_known(channel_id, message_id, attempt_id, usage)
             raise ParticipationPending(ParticipationReason.ALREADY_FAILED_KNOWN) from None
         try:
             with Store.open(self._db_path) as store:
-                return store.resolve_jev(
+                return store.resolve_decision(
                     channel_id,
                     message_id,
                     attempt_id=attempt_id,
@@ -380,7 +382,7 @@ class ParticipationLedger:
     ) -> None:
         try:
             with Store.open(self._db_path) as store:
-                store.resolve_jev(
+                store.resolve_decision(
                     channel_id,
                     message_id,
                     attempt_id=attempt_id,
@@ -405,13 +407,13 @@ class ParticipationLedger:
             # Second unknown outcome => terminal observe, never a third call.
             try:
                 with Store.open(self._db_path) as store:
-                    store.mark_jev_observe(channel_id, message_id)
+                    store.mark_decision_observe(channel_id, message_id)
             except StoreError as exc:
                 raise ParticipationError(str(exc)) from None
             return
         try:
             with Store.open(self._db_path) as store:
-                store.resolve_jev(
+                store.resolve_decision(
                     channel_id,
                     message_id,
                     attempt_id=attempt_id,
@@ -440,7 +442,7 @@ class ParticipationLedger:
             # Second unknown outcome => terminal observe, never a third call.
             try:
                 with Store.open(self._db_path) as store:
-                    return store.mark_jev_observe(
+                    return store.mark_decision_observe(
                         channel_id,
                         message_id,
                         input_tokens=None if usage is None else usage["input_tokens"],

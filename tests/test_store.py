@@ -543,7 +543,7 @@ def test_v1_to_v2_migration_preserves_outbox(tmp_path):
     _make_v1_db(db)
     with Store.open(db) as store:
         version = store._conn.execute("PRAGMA user_version;").fetchone()[0]
-        assert version == 2
+        assert version == 3
         assert store.get_native_sid() is None
         data = store.read_entries(unread_only=False)
     assert [e["message_id"] for e in data["entries"]] == [101]
@@ -553,7 +553,7 @@ def test_v1_to_v2_migration_preserves_outbox(tmp_path):
         tables = {
             r[0] for r in store._conn.execute("SELECT name FROM sqlite_master WHERE type='table';")
         }
-    assert {"jobs", "sends", "jev_decisions", "sessions"} <= tables
+    assert {"jobs", "sends", "decision_decisions", "sessions"} <= tables
 
 
 def test_v1_db_without_job_rows_stops_prefix(tmp_path):
@@ -779,7 +779,7 @@ def test_jev_pending_resolve_conditional(tmp_path):
     db = tmp_path / "state.db"
     _seed_job(db)
     with Store.open(db) as store:
-        pending = store.insert_jev_pending(
+        pending = store.insert_decision_pending(
             7,
             101,
             context_sha256="a" * 64,
@@ -790,7 +790,7 @@ def test_jev_pending_resolve_conditional(tmp_path):
         assert pending["status"] == "pending"
         assert pending["attempts"] == 1
         with pytest.raises(StoreError):
-            store.resolve_jev(
+            store.resolve_decision(
                 7,
                 101,
                 attempt_id="stale",
@@ -799,7 +799,7 @@ def test_jev_pending_resolve_conditional(tmp_path):
                 input_tokens=10,
                 output_tokens=1,
             )
-        decided = store.resolve_jev(
+        decided = store.resolve_decision(
             7,
             101,
             attempt_id="att1",
@@ -811,14 +811,14 @@ def test_jev_pending_resolve_conditional(tmp_path):
         )
         assert decided["status"] == "decided"
         assert decided["participation"] == "respond"
-        assert store.jev_unknown_blocked() is False
+        assert store.decision_unknown_blocked() is False
 
 
 def test_jev_retry_once_then_observe(tmp_path):
     db = tmp_path / "state.db"
     _seed_job(db)
     with Store.open(db) as store:
-        store.insert_jev_pending(
+        store.insert_decision_pending(
             7,
             101,
             context_sha256="a" * 64,
@@ -828,14 +828,14 @@ def test_jev_retry_once_then_observe(tmp_path):
         )
         # Stale attempt id cannot arm the retry.
         with pytest.raises(StoreError):
-            store.bump_jev_retry(
+            store.bump_decision_retry(
                 7,
                 101,
                 old_attempt_id="nope",
                 new_attempt_id="att2",
                 attempted_day=DAY_A,
             )
-        bumped = store.bump_jev_retry(
+        bumped = store.bump_decision_retry(
             7,
             101,
             old_attempt_id="att1",
@@ -846,7 +846,7 @@ def test_jev_retry_once_then_observe(tmp_path):
         assert bumped["attempt_id"] == "att2"
         # Second attempt cannot arm another retry.
         with pytest.raises(StoreError):
-            store.bump_jev_retry(
+            store.bump_decision_retry(
                 7,
                 101,
                 old_attempt_id="att2",
@@ -854,13 +854,13 @@ def test_jev_retry_once_then_observe(tmp_path):
                 attempted_day=DAY_A,
             )
         # Unknown outcome at attempts == 2 resolves terminally as observe.
-        observed = store.mark_jev_observe(7, 101)
+        observed = store.mark_decision_observe(7, 101)
         assert observed["status"] == "decided"
         assert observed["participation"] == "observe"
         job = store.get_job(7, 101)
         assert (job["stage"], job["outcome"]) == ("done", "observed")
         # Idempotent repeat.
-        assert store.mark_jev_observe(7, 101)["participation"] == "observe"
+        assert store.mark_decision_observe(7, 101)["participation"] == "observe"
 
 
 def test_jev_failed_unknown_blocks_new(tmp_path):
@@ -868,7 +868,7 @@ def test_jev_failed_unknown_blocks_new(tmp_path):
     _seed_job(db, message_id=101)
     _seed_job(db, message_id=102)
     with Store.open(db) as store:
-        store.insert_jev_pending(
+        store.insert_decision_pending(
             7,
             101,
             context_sha256="a" * 64,
@@ -876,19 +876,19 @@ def test_jev_failed_unknown_blocks_new(tmp_path):
             author_uid=2,
             attempted_day=DAY_A,
         )
-        assert store.jev_unknown_blocked() is True
-        store.resolve_jev(7, 101, attempt_id="att1", status="failed_unknown")
-        assert store.jev_unknown_blocked() is True
+        assert store.decision_unknown_blocked() is True
+        store.resolve_decision(7, 101, attempt_id="att1", status="failed_unknown")
+        assert store.decision_unknown_blocked() is True
 
 
-def test_jev_cost_for_day_counts_known_and_lower_bound(tmp_path):
+def test_decision_cost_for_day_counts_known_and_lower_bound(tmp_path):
     db = tmp_path / "state.db"
     _seed_job(db, message_id=101)
     _seed_job(db, message_id=102)
     _seed_job(db, message_id=103)
     with Store.open(db) as store:
-        assert store.jev_cost_for_day(DAY_A) == "0"
-        store.insert_jev_pending(
+        assert store.decision_cost_for_day(DAY_A) == "0"
+        store.insert_decision_pending(
             7,
             101,
             context_sha256="a" * 64,
@@ -896,7 +896,7 @@ def test_jev_cost_for_day_counts_known_and_lower_bound(tmp_path):
             author_uid=2,
             attempted_day=DAY_A,
         )
-        store.resolve_jev(
+        store.resolve_decision(
             7,
             101,
             attempt_id="a1",
@@ -905,8 +905,8 @@ def test_jev_cost_for_day_counts_known_and_lower_bound(tmp_path):
             input_tokens=1_000_000,
             output_tokens=0,
         )
-        assert store.jev_cost_for_day(DAY_A) == "0.042"
-        store.insert_jev_pending(
+        assert store.decision_cost_for_day(DAY_A) == "0.042"
+        store.insert_decision_pending(
             7,
             102,
             context_sha256="b" * 64,
@@ -914,7 +914,7 @@ def test_jev_cost_for_day_counts_known_and_lower_bound(tmp_path):
             author_uid=2,
             attempted_day=DAY_A,
         )
-        store.resolve_jev(
+        store.resolve_decision(
             7,
             102,
             attempt_id="a2",
@@ -922,9 +922,9 @@ def test_jev_cost_for_day_counts_known_and_lower_bound(tmp_path):
             input_tokens=1_000_000,
             output_tokens=0,
         )
-        assert store.jev_cost_for_day(DAY_A) == "0.084"
+        assert store.decision_cost_for_day(DAY_A) == "0.084"
         # Other days do not leak in.
-        store.insert_jev_pending(
+        store.insert_decision_pending(
             7,
             103,
             context_sha256="c" * 64,
@@ -932,7 +932,7 @@ def test_jev_cost_for_day_counts_known_and_lower_bound(tmp_path):
             author_uid=2,
             attempted_day="2026-10-28",
         )
-        store.resolve_jev(
+        store.resolve_decision(
             7,
             103,
             attempt_id="a3",
@@ -941,7 +941,7 @@ def test_jev_cost_for_day_counts_known_and_lower_bound(tmp_path):
             input_tokens=1_000_000,
             output_tokens=0,
         )
-        assert store.jev_cost_for_day(DAY_A) == "0.084"
+        assert store.decision_cost_for_day(DAY_A) == "0.084"
 
 
 def test_ack_advances_over_mixed_done_skipped_failed(tmp_path):

@@ -244,7 +244,7 @@ class ResponderSubmitMixin:
         # hold; the job stays queued and the next tick observes the hold.
         try:
             record = await self._participation_ledger.classify(
-                self._jev_adapter,
+                self._decision_adapter,
                 snapshot,
                 channel_id=channel_id,
                 message_id=message_id,

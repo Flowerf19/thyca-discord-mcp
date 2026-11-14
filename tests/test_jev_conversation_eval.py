@@ -447,11 +447,11 @@ def test_timeout_error_stops_with_no_auto_retry(capsys):
     assert report.failed == ["t2"]
     assert "retry" in (report.stopped_reason or "").lower()
     out = capsys.readouterr().out
-    assert "TYPESAFE_API_KEY" not in out
+    assert "DECISION_API_KEY" not in out
 
 
 def test_offline_default_reads_no_key_and_imports_no_sdk(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("TYPESAFE_API_KEY", "SENTINEL-KEY-should-never-be-read")
+    monkeypatch.setenv("DECISION_API_KEY", "SENTINEL-KEY-should-never-be-read")
     for mod in ("typesafe_sdk", "dotenv"):
         monkeypatch.delitem(sys.modules, mod, raising=False)
     fixture = tmp_path / "cases.json"
@@ -542,7 +542,7 @@ def test_failed_cases_listed_not_silently_passed():
 
 
 def test_credential_error_paths_do_not_format_key_or_env(monkeypatch, capsys):
-    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("DECISION_API_KEY", raising=False)
     monkeypatch.delitem(sys.modules, "dotenv", raising=False)
     err = None
     try:
@@ -1066,7 +1066,7 @@ def test_report_collision_before_key_read(tmp_path, monkeypatch, capsys):
     fixture.write_text(json.dumps(make_fixture([make_case()])), encoding="utf-8")
     existing = tmp_path / "report.json"
     existing.write_text("{}", encoding="utf-8")
-    monkeypatch.setenv("TYPESAFE_API_KEY", "SENTINEL-KEY-collision-before-read")
+    monkeypatch.setenv("DECISION_API_KEY", "SENTINEL-KEY-collision-before-read")
     rc = rx.main(
         [
             "--cases",
@@ -1245,7 +1245,7 @@ def test_cli_selection_reports_unrun_cases(tmp_path, monkeypatch):
 
 def test_empty_paid_run_rejected_before_key(tmp_path, monkeypatch, capsys):
     fixture = _write_fixture(tmp_path, "empty.json", [])
-    monkeypatch.setenv("TYPESAFE_API_KEY", "SENTINEL-EMPTY-NEVER-READ")
+    monkeypatch.setenv("DECISION_API_KEY", "SENTINEL-EMPTY-NEVER-READ")
     called = []
     monkeypatch.setattr(rx, "make_sdk_provider", lambda key: called.append(key))
     rc = rx.main(["--cases", str(fixture), "--run", "--max-calls", "1", "--max-estimated-usd", "1"])

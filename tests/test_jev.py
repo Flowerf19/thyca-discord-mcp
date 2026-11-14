@@ -20,15 +20,15 @@ from pathlib import Path
 import pytest
 
 from conversation import ConversationError, project_conversation_state
-from jev import (
-    JEV_BASE_URL,
-    JEV_MODEL,
-    JEV_TIMEOUT,
+from decision import (
+    DECISION_BASE_URL,
+    DECISION_MODEL,
+    DECISION_TIMEOUT,
     QUESTION_IDS,
-    JevAdapter,
-    JevDataError,
-    JevError,
-    JevProviderResult,
+    DecisionAdapter,
+    DecisionDataError,
+    DecisionError,
+    DecisionProviderResult,
     build_questions,
     make_sdk_provider,
     validate_answers,
@@ -106,10 +106,10 @@ def perfect_answers(state=None, *, participation="respond", explicit_prob=1.0):
 
 
 def make_result(state=None, **overrides):
-    result = JevProviderResult(
+    result = DecisionProviderResult(
         answers=perfect_answers(state),
         usage={"input_tokens": 1000, "output_tokens": 5},
-        model=JEV_MODEL,
+        model=DECISION_MODEL,
         latency_ms=7,
     )
     for key, value in overrides.items():
@@ -128,9 +128,9 @@ def test_question_ids_exact():
         "explicit_assistant_request",
         "participation",
     )
-    assert JEV_MODEL == "jev-1.13.0"
-    assert JEV_BASE_URL == "https://api.typesafe.ai"
-    assert JEV_TIMEOUT == 10.0
+    assert DECISION_MODEL == "jev-1.13.0"
+    assert DECISION_BASE_URL == "https://api.typesafe.ai"
+    assert DECISION_TIMEOUT == 10.0
 
 
 def test_build_questions_matches_runner_all_thirty():
@@ -200,7 +200,7 @@ def test_unknown_probability_key_rejected_bounded():
     questions = build_questions(make_state())
     answers = perfect_answers()
     answers["addressee"]["probabilities"]["CANARY-JUNK-KEY"] = 0.5
-    with pytest.raises(JevDataError) as excinfo:
+    with pytest.raises(DecisionDataError) as excinfo:
         validate_answers(questions, answers)
     assert "CANARY" not in str(excinfo.value)
 
@@ -210,41 +210,41 @@ def test_bad_confidence_and_noul_rejected():
     for bad_conf in (1.5, -0.1, float("nan"), float("inf"), True, "high"):
         bad = perfect_answers()
         bad["addressee"]["confidence"] = bad_conf
-        with pytest.raises(JevDataError):
+        with pytest.raises(DecisionDataError):
             validate_answers(questions, bad)
     for bad_noul in (float("nan"), float("inf"), 1.5, -0.1, True, "yes", None):
         bad = perfect_answers()
         bad["explicit_assistant_request"] = {"type": "noul", "noul": bad_noul}
-        with pytest.raises(JevDataError):
+        with pytest.raises(DecisionDataError):
             validate_answers(questions, bad)
 
 
 def test_answer_key_and_choice_bounds():
     # Security wording: generic mismatch/option messages never echo untrusted
-    # keys or choices. Classification (JevDataError) and failure preserved.
+    # keys or choices. Classification (DecisionDataError) and failure preserved.
     questions = build_questions(make_state())
     missing = perfect_answers()
     del missing["participation"]
-    with pytest.raises(JevDataError, match="answer keys mismatch"):
+    with pytest.raises(DecisionDataError, match="answer keys mismatch"):
         validate_answers(questions, missing)
     extra = perfect_answers()
     extra["invented"] = {"type": "noul", "noul": 0.5}
-    with pytest.raises(JevDataError, match="answer keys mismatch"):
+    with pytest.raises(DecisionDataError, match="answer keys mismatch"):
         validate_answers(questions, extra)
     wrong_choice = perfect_answers()
     wrong_choice["addressee"]["choice"] = "ghost_demo"
-    with pytest.raises(JevDataError, match="not an allowed option"):
+    with pytest.raises(DecisionDataError, match="not an allowed option"):
         validate_answers(questions, wrong_choice)
     unhashable = perfect_answers()
     unhashable["addressee"]["choice"] = ["bot_demo"]
-    with pytest.raises(JevDataError) as excinfo:
+    with pytest.raises(DecisionDataError) as excinfo:
         validate_answers(questions, unhashable)
     assert "list" in str(excinfo.value)
     mistyped = perfect_answers()
     mistyped["addressee"]["type"] = "noul"
-    with pytest.raises(JevDataError, match="expected type"):
+    with pytest.raises(DecisionDataError, match="expected type"):
         validate_answers(questions, mistyped)
-    with pytest.raises(JevDataError, match="must be an object"):
+    with pytest.raises(DecisionDataError, match="must be an object"):
         validate_answers(questions, ["not", "an", "object"])
 
 
@@ -262,7 +262,7 @@ def test_answer_key_and_choice_bounds():
     ],
 )
 def test_validate_usage_strict(usage):
-    with pytest.raises(JevDataError):
+    with pytest.raises(DecisionDataError):
         validate_usage(usage)
     assert validate_usage({"input_tokens": 0, "output_tokens": 0}) == {
         "input_tokens": 0,
@@ -273,8 +273,14 @@ def test_validate_usage_strict(usage):
 def test_validate_model_id_exact_pin():
     assert validate_model_id("jev-1.13.0") == "jev-1.13.0"
     for bad in ("jev-9.9.9", "jev-latest", "", "  ", " jev-1.13.0", "jev-1.13.0\n", None, 42):
-        with pytest.raises(JevDataError):
+        with pytest.raises(DecisionDataError):
             validate_model_id(bad)
+
+
+def test_validate_model_id_with_expected_allows_other_jev():
+    assert validate_model_id("jev-1.14.0", expected="jev-1.14.0") == "jev-1.14.0"
+    with pytest.raises(DecisionDataError, match="expected model"):
+        validate_model_id("jev-1.13.0", expected="jev-1.14.0")
 
 
 # ---------------------------------------------------------------------------
@@ -356,7 +362,7 @@ class _FakeSDK:
         monkeypatch.setitem(sys.modules, "typesafe_sdk", self.module)
 
 
-def _sdk_response(*, state=None, usage=None, model=JEV_MODEL, answers=None):
+def _sdk_response(*, state=None, usage=None, model=DECISION_MODEL, answers=None):
     return types.SimpleNamespace(
         answers=copy.deepcopy(answers if answers is not None else perfect_answers(state)),
         usage=dict(usage or {"input_tokens": 1000, "output_tokens": 5}),
@@ -376,7 +382,7 @@ def test_sdk_exact_ctor_kwargs_and_questions(monkeypatch):
     assert fake.client_kwargs["api_key"] == "FAKE-KEY-123"
     assert fake.client_kwargs["base_url"] == "https://api.typesafe.ai"
     assert fake.client_kwargs["model"] == "jev-1.13.0"
-    assert fake.client_kwargs["timeout"] == 10.0 == JEV_TIMEOUT
+    assert fake.client_kwargs["timeout"] == 10.0 == DECISION_TIMEOUT
     assert isinstance(fake.client_kwargs["retry"], fake.module.RetryPolicy)
     assert fake.retry_kwargs == {"args": (), "kwargs": {"max_retries": 0}}
     assert len(fake.system_one_calls) == 1
@@ -396,7 +402,7 @@ def test_sdk_exact_ctor_kwargs_and_questions(monkeypatch):
 def test_sdk_missing_interface_failclosed_no_rpc(monkeypatch, omit):
     fake = _FakeSDK(response_fn=lambda: None, omit=(omit,))
     fake.install(monkeypatch)
-    with pytest.raises(JevError) as excinfo:
+    with pytest.raises(DecisionError) as excinfo:
         make_sdk_provider("FAKE-KEY")
     assert excinfo.value.unknown_billing is False
     assert fake.system_one_calls == []
@@ -404,7 +410,7 @@ def test_sdk_missing_interface_failclosed_no_rpc(monkeypatch, omit):
 
 def test_sdk_missing_module_failclosed_no_rpc(monkeypatch):
     monkeypatch.setitem(sys.modules, "typesafe_sdk", None)
-    with pytest.raises(JevError) as excinfo:
+    with pytest.raises(DecisionError) as excinfo:
         make_sdk_provider("FAKE-KEY")
     assert excinfo.value.unknown_billing is False
     assert "Unsupported" in excinfo.value.detail or "Missing" in excinfo.value.detail
@@ -416,7 +422,7 @@ def test_sdk_invalid_retry_failclosed_no_fallback(monkeypatch):
 
     fake = _FakeSDK(response_fn=lambda: None, retry_init=_boom)
     fake.install(monkeypatch)
-    with pytest.raises(JevError) as excinfo:
+    with pytest.raises(DecisionError) as excinfo:
         make_sdk_provider("FAKE-KEY")
     assert excinfo.value.unknown_billing is False
     assert fake.system_one_calls == []
@@ -431,7 +437,7 @@ def test_sdk_unsupported_client_kwargs_failclosed(monkeypatch):
     fake.install(monkeypatch)
     provider = make_sdk_provider("FAKE-KEY")
     state = project_conversation_state(make_state())
-    with pytest.raises(JevError) as excinfo:
+    with pytest.raises(DecisionError) as excinfo:
         asyncio.run(provider(state, build_questions(state)))
     assert excinfo.value.unknown_billing is False
     assert fake.system_one_calls == []
@@ -451,7 +457,7 @@ def test_sdk_close_failure_after_response_keeps_known_usage(monkeypatch):
     )
     fake.install(monkeypatch)
     provider = make_sdk_provider("FAKE-KEY")
-    with pytest.raises(JevError) as excinfo:
+    with pytest.raises(DecisionError) as excinfo:
         asyncio.run(provider(state, build_questions(state)))
     err = excinfo.value
     assert err.usage == {"input_tokens": 1000, "output_tokens": 1}
@@ -483,7 +489,7 @@ def test_sdk_close_failure_unknown_controls(monkeypatch, kind):
         fake = _FakeSDK(response_fn=_no_resp)
     fake.install(monkeypatch)
     provider = make_sdk_provider("FAKE-KEY")
-    with pytest.raises(JevError) as excinfo:
+    with pytest.raises(DecisionError) as excinfo:
         asyncio.run(provider(state, build_questions(state)))
     err = excinfo.value
     assert err.usage is None
@@ -492,7 +498,7 @@ def test_sdk_close_failure_unknown_controls(monkeypatch, kind):
 
 
 def test_sdk_error_classification_bounded():
-    from jev import _classify_sdk_error
+    from decision import _classify_sdk_error
 
     class TypeSafeAPITimeoutError(Exception):
         pass
@@ -534,7 +540,7 @@ def test_sdk_logging_forced_warning_despite_env(monkeypatch, caplog, capsys):
     # leaked raw provider bodies via typesafe_sdk WARNING
     # (_prepare_system_one_response drops unknown types). Stricter silence
     # at ALL levels is the expected secure behavior; provider failures
-    # still raise bounded JevError with usage (no weakened failure).
+    # still raise bounded DecisionError with usage (no weakened failure).
     fake = _FakeSDK(response_fn=lambda: None)
     fake.install(monkeypatch)
     monkeypatch.setenv("TYPESAFE_LOG_LEVEL", "DEBUG")
@@ -747,8 +753,8 @@ def test_sdk_unrecognized_answer_warning_silenced_real_sdk(monkeypatch, caplog, 
                 return make_result(answers=copy.deepcopy(dropped))
 
             with caplog.at_level(logging.DEBUG):
-                with pytest.raises(JevError) as excinfo:
-                    asyncio.run(JevAdapter(provider=_dropped_provider).decide(make_state()))
+                with pytest.raises(DecisionError) as excinfo:
+                    asyncio.run(DecisionAdapter(provider=_dropped_provider).decide(make_state()))
             err = excinfo.value
             assert err.kind == "validation"
             assert err.usage == {"input_tokens": 1000, "output_tokens": 5}
@@ -779,14 +785,14 @@ def test_decide_success_returns_typed_decision():
         calls.append((copy.deepcopy(sent_state), copy.deepcopy(sent_questions)))
         answers = perfect_answers(state)
         answers["addressee"]["confidence"] = 0.8
-        return JevProviderResult(
+        return DecisionProviderResult(
             answers=answers,
             usage={"input_tokens": 1000, "output_tokens": 5},
-            model=JEV_MODEL,
+            model=DECISION_MODEL,
             latency_ms=9,
         )
 
-    decision = asyncio.run(JevAdapter(provider=provider).decide(state))
+    decision = asyncio.run(DecisionAdapter(provider=provider).decide(state))
     assert len(calls) == 1
     assert calls[0][0] == project_conversation_state(state)
     assert calls[0][1] == build_questions(state)
@@ -808,7 +814,7 @@ def test_decide_validates_state_before_provider():
         raise AssertionError("unreachable")
 
     with pytest.raises(ConversationError):
-        asyncio.run(JevAdapter(provider=provider).decide(make_state(new_message_id="nope")))
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state(new_message_id="nope")))
     assert calls == []
 
 
@@ -821,7 +827,7 @@ def test_decide_invalid_new_message_id_types_no_provider(bad_id):
         raise AssertionError("unreachable")
 
     with pytest.raises(ConversationError, match="new_message_id"):
-        asyncio.run(JevAdapter(provider=provider).decide(make_state(new_message_id=bad_id)))
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state(new_message_id=bad_id)))
     assert calls == []
 
 
@@ -833,7 +839,7 @@ def test_decide_hands_provider_a_detached_snapshot():
         seen.append(copy.deepcopy(sent_state))
         return make_result(state)
 
-    asyncio.run(JevAdapter(provider=provider).decide(state))
+    asyncio.run(DecisionAdapter(provider=provider).decide(state))
     state["messages"][0]["text"] = "mutated after the call"
     state["participants"].append({"uid": "mallory_demo", "display_name": "Mallory"})
     assert seen[0] == project_conversation_state(make_state())
@@ -848,8 +854,8 @@ def test_decide_hands_provider_a_detached_snapshot():
 
 def test_decide_no_key_no_provider_auth_closed(monkeypatch):
     monkeypatch.delitem(sys.modules, "typesafe_sdk", raising=False)
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter().decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter().decide(make_state()))
     assert excinfo.value.kind == "auth"
     assert excinfo.value.unknown_billing is False
     assert "typesafe_sdk" not in sys.modules
@@ -858,8 +864,8 @@ def test_decide_no_key_no_provider_auth_closed(monkeypatch):
 @pytest.mark.parametrize("key", ["", "   ", 12345, b"bytes-key"])
 def test_decide_blank_or_nonstring_key_closed_no_rpc(monkeypatch, key):
     monkeypatch.delitem(sys.modules, "typesafe_sdk", raising=False)
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(api_key=key).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(api_key=key).decide(make_state()))
     assert excinfo.value.kind == "auth"
     assert excinfo.value.unknown_billing is False
     assert "typesafe_sdk" not in sys.modules
@@ -872,8 +878,8 @@ def test_decide_valid_usage_bad_answers_carries_usage():
     async def provider(sent_state, sent_questions):
         return make_result(answers=copy.deepcopy(bad))
 
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage == {"input_tokens": 1000, "output_tokens": 5}
@@ -894,8 +900,8 @@ def test_decide_bad_usage_flags_billing_unknown(usage):
     async def provider(sent_state, sent_questions):
         return make_result(usage=usage)
 
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage is None
@@ -907,8 +913,8 @@ def test_decide_wrong_model_carries_usage(model, retained):
     async def provider(sent_state, sent_questions):
         return make_result(model=model)
 
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.usage == {"input_tokens": 1000, "output_tokens": 5}
     assert err.unknown_billing is False
@@ -919,8 +925,8 @@ def test_decide_unexpected_provider_exception_bounded_unknown():
     async def provider(sent_state, sent_questions):
         raise ValueError("CANARY-IN-UNEXPECTED-MESSAGE-sk-live-1")
 
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "unknown"
     assert err.detail == "ValueError"
@@ -930,7 +936,7 @@ def test_decide_unexpected_provider_exception_bounded_unknown():
 
 def test_decide_sanitizes_carried_usage_and_model():
     async def provider(sent_state, sent_questions):
-        raise JevError(
+        raise DecisionError(
             "timeout",
             detail="TypeSafeAPITimeoutError",
             unknown_billing=False,
@@ -938,8 +944,8 @@ def test_decide_sanitizes_carried_usage_and_model():
             model="  ",
         )
 
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.usage is None
     assert err.model is None
@@ -954,8 +960,8 @@ def test_decide_missing_model_carries_valid_usage():
             latency_ms=1,
         )
 
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage == {"input_tokens": 1000, "output_tokens": 1}
@@ -983,8 +989,8 @@ def test_decide_raising_model_getter_carries_usage_no_leak():
     async def provider(sent_state, sent_questions):
         return RaisingModel()
 
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage == {"input_tokens": 1000, "output_tokens": 1}
@@ -1000,16 +1006,16 @@ def test_decide_missing_latency_carries_valid_usage():
         return types.SimpleNamespace(
             answers=copy.deepcopy(perfect_answers()),
             usage={"input_tokens": 1000, "output_tokens": 1},
-            model=JEV_MODEL,
+            model=DECISION_MODEL,
         )
 
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage == {"input_tokens": 1000, "output_tokens": 1}
     assert err.unknown_billing is False
-    assert err.model == JEV_MODEL
+    assert err.model == DECISION_MODEL
     assert err.detail == "AttributeError"
 
 
@@ -1020,7 +1026,7 @@ def test_decide_raising_latency_getter_carries_usage_no_leak():
         def __init__(self):
             self.answers = copy.deepcopy(perfect_answers())
             self.usage = {"input_tokens": 1000, "output_tokens": 1}
-            self.model = JEV_MODEL
+            self.model = DECISION_MODEL
 
         @property
         def latency_ms(self):
@@ -1029,13 +1035,13 @@ def test_decide_raising_latency_getter_carries_usage_no_leak():
     async def provider(sent_state, sent_questions):
         return RaisingLatency()
 
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage == {"input_tokens": 1000, "output_tokens": 1}
     assert err.unknown_billing is False
-    assert err.model == JEV_MODEL
+    assert err.model == DECISION_MODEL
     assert err.detail == "RuntimeError"
     assert canary not in str(err)
     assert canary not in repr(err)
@@ -1057,7 +1063,7 @@ def test_sdk_model_getter_raises_preserves_usage(monkeypatch):
     fake = _FakeSDK(response_fn=lambda: BadModelResponse())
     fake.install(monkeypatch)
     provider = make_sdk_provider("FAKE-KEY")
-    with pytest.raises(JevError) as excinfo:
+    with pytest.raises(DecisionError) as excinfo:
         asyncio.run(provider(state, build_questions(state)))
     err = excinfo.value
     assert err.usage == {"input_tokens": 1000, "output_tokens": 1}
@@ -1076,8 +1082,8 @@ def test_extra_answer_key_canary_absent_preserves_failure(caplog, capsys):
         return make_result(answers=copy.deepcopy(bad))
 
     with caplog.at_level(logging.DEBUG):
-        with pytest.raises(JevError) as excinfo:
-            asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+        with pytest.raises(DecisionError) as excinfo:
+            asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage == {"input_tokens": 1000, "output_tokens": 5}
@@ -1098,8 +1104,8 @@ def test_invalid_choice_canary_absent_preserves_failure(caplog, capsys):
         return make_result(answers=copy.deepcopy(bad))
 
     with caplog.at_level(logging.DEBUG):
-        with pytest.raises(JevError) as excinfo:
-            asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+        with pytest.raises(DecisionError) as excinfo:
+            asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage == {"input_tokens": 1000, "output_tokens": 5}
@@ -1119,8 +1125,8 @@ def test_suspect_model_canary_omitted_preserves_failure(caplog, capsys):
         return make_result(model=canary)
 
     with caplog.at_level(logging.DEBUG):
-        with pytest.raises(JevError) as excinfo:
-            asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+        with pytest.raises(DecisionError) as excinfo:
+            asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage == {"input_tokens": 1000, "output_tokens": 5}
@@ -1148,8 +1154,8 @@ def test_lowercase_model_canary_omitted_preserves_failure(canary, caplog, capsys
         return make_result(model=canary)
 
     with caplog.at_level(logging.DEBUG):
-        with pytest.raises(JevError) as excinfo:
-            asyncio.run(JevAdapter(provider=provider).decide(make_state()))
+        with pytest.raises(DecisionError) as excinfo:
+            asyncio.run(DecisionAdapter(provider=provider).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage == {"input_tokens": 1000, "output_tokens": 5}
@@ -1167,12 +1173,12 @@ def test_decide_single_call_no_retry_no_reuse_state():
 
     async def provider(sent_state, sent_questions):
         calls.append(1)
-        raise JevError("timeout", detail="TypeSafeAPITimeoutError")
+        raise DecisionError("timeout", detail="TypeSafeAPITimeoutError")
 
-    adapter = JevAdapter(provider=provider)
-    with pytest.raises(JevError):
+    adapter = DecisionAdapter(provider=provider)
+    with pytest.raises(DecisionError):
         asyncio.run(adapter.decide(make_state()))
-    with pytest.raises(JevError):
+    with pytest.raises(DecisionError):
         asyncio.run(adapter.decide(make_state()))
     assert len(calls) == 2  # exactly one provider call per decide(), never retried
 
@@ -1184,8 +1190,8 @@ def test_provider_cannot_weaken_validation_by_mutating_questions():
         answers["invented"] = {"type": "noul", "noul": 0.5}
         return make_result(answers=answers)
 
-    with pytest.raises(JevError) as excinfo:
-        asyncio.run(JevAdapter(provider=sneaky).decide(make_state()))
+    with pytest.raises(DecisionError) as excinfo:
+        asyncio.run(DecisionAdapter(provider=sneaky).decide(make_state()))
     err = excinfo.value
     assert err.kind == "validation"
     assert err.usage == {"input_tokens": 1000, "output_tokens": 5}
@@ -1198,7 +1204,7 @@ def test_decide_cancellation_propagates():
             await asyncio.sleep(10)
             raise AssertionError("unreachable")
 
-        task = asyncio.ensure_future(JevAdapter(provider=provider).decide(make_state()))
+        task = asyncio.ensure_future(DecisionAdapter(provider=provider).decide(make_state()))
         await asyncio.sleep(0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1220,9 +1226,9 @@ def test_constructor_defers_all_work(monkeypatch):
         calls.append(1)
         return make_result()
 
-    JevAdapter(api_key="FAKE-KEY", provider=provider)
-    JevAdapter(api_key="FAKE-KEY")
-    JevAdapter()
+    DecisionAdapter(api_key="FAKE-KEY", provider=provider)
+    DecisionAdapter(api_key="FAKE-KEY")
+    DecisionAdapter()
     assert calls == []
     assert "typesafe_sdk" not in sys.modules
 
@@ -1231,7 +1237,7 @@ def test_api_key_never_in_errors_or_logs(monkeypatch, caplog):
     canary = "SECRET-KEY-CANARY-sk-live-999"
     fake = _FakeSDK(response_fn=lambda: None, omit=("RetryPolicy",))
     fake.install(monkeypatch)
-    with pytest.raises(JevError) as excinfo:
+    with pytest.raises(DecisionError) as excinfo:
         make_sdk_provider(canary)
     assert canary not in str(excinfo.value)
     assert canary not in excinfo.value.detail
@@ -1240,17 +1246,17 @@ def test_api_key_never_in_errors_or_logs(monkeypatch, caplog):
         return make_result()
 
     with caplog.at_level(logging.DEBUG):
-        asyncio.run(JevAdapter(api_key=canary, provider=provider).decide(make_state()))
+        asyncio.run(DecisionAdapter(api_key=canary, provider=provider).decide(make_state()))
     assert canary not in caplog.text
 
 
 def test_offline_default_reads_no_key_and_imports_no_sdk(monkeypatch):
-    monkeypatch.setenv("TYPESAFE_API_KEY", "SENTINEL-KEY-should-never-be-read")
+    monkeypatch.setenv("DECISION_API_KEY", "SENTINEL-KEY-should-never-be-read")
     for mod in ("typesafe_sdk", "dotenv"):
         monkeypatch.delitem(sys.modules, mod, raising=False)
     import conversation  # noqa: F401
-    import jev  # noqa: F401
+    import decision  # noqa: F401
 
-    adapter = JevAdapter(provider=lambda s, q: make_result())
+    adapter = DecisionAdapter(provider=lambda s, q: make_result())
     assert adapter is not None
     assert "typesafe_sdk" not in sys.modules

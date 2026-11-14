@@ -383,7 +383,7 @@ async def test_cancellation_propagates():
 # routing tests do NOT use this fixture (explicit deps only).
 
 
-class _LegacyJevAdapter:
+class _LegacyDecisionAdapter:
     """Synthetic provider stub: never called by the legacy fake ledger."""
 
     def __init__(self):
@@ -394,7 +394,7 @@ class _LegacyJevAdapter:
         raise AssertionError("legacy fake ledger must never call the provider")
 
 
-def _legacy_collector(owner_uid, bot_uid):
+def _stub_collector(owner_uid, bot_uid):
     """Single-message canonical snapshot matching the frozen entry."""
 
     async def collect(entry):
@@ -453,7 +453,7 @@ class _LegacyLedger:
 
 
 @pytest.fixture(autouse=True)
-def _inject_legacy_jev(monkeypatch):
+def _inject_stub_decision(monkeypatch):
     orig_init = Responder.__init__
 
     def patched(
@@ -463,14 +463,14 @@ def _inject_legacy_jev(monkeypatch):
         *,
         client=None,
         source_checker=None,
-        jev_adapter=None,
+        decision_adapter=None,
         context_collector=None,
         participation_ledger=None,
     ):
-        if jev_adapter is None:
-            jev_adapter = _LegacyJevAdapter()
+        if decision_adapter is None:
+            decision_adapter = _LegacyDecisionAdapter()
         if context_collector is None:
-            context_collector = _legacy_collector(settings.owner_uid, bot.user.id)
+            context_collector = _stub_collector(settings.owner_uid, bot.user.id)
         if participation_ledger is None:
             participation_ledger = _LegacyLedger()
         return orig_init(
@@ -479,7 +479,7 @@ def _inject_legacy_jev(monkeypatch):
             bot,
             client=client,
             source_checker=source_checker,
-            jev_adapter=jev_adapter,
+            decision_adapter=decision_adapter,
             context_collector=context_collector,
             participation_ledger=participation_ledger,
         )

@@ -339,7 +339,7 @@ async def _running(monkeypatch, settings, bot):
             s,
             b,
             client=_StubNative(),
-            jev_adapter=_StubAdapter(),
+            decision_adapter=_StubAdapter(),
             context_collector=_stub_collector,
             participation_ledger=_StubLedger(),
         ),

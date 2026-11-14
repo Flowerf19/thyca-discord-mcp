@@ -417,7 +417,7 @@ def test_new_message_reply_status(reply_to, new_id, expected):
 
 
 def test_projection_needs_no_env_key_or_sdk(monkeypatch):
-    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("DECISION_API_KEY", raising=False)
     for mod in ("typesafe_sdk", "dotenv"):
         monkeypatch.delitem(sys.modules, mod, raising=False)
     snapshot = project_conversation_state(make_state())
@@ -427,7 +427,7 @@ def test_projection_needs_no_env_key_or_sdk(monkeypatch):
 
 
 def test_package_import_reads_no_env(monkeypatch):
-    monkeypatch.setenv("TYPESAFE_API_KEY", "SENTINEL-should-never-be-read")
+    monkeypatch.setenv("DECISION_API_KEY", "SENTINEL-should-never-be-read")
     import conversation  # noqa: F401
 
     blob = json.dumps(project_conversation_state(make_state()))

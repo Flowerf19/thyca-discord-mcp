@@ -16,7 +16,7 @@ from .base import (
     _check_sid,
     _now_iso,
     _require_id,
-    _row_to_jev,
+    _row_to_decision,
 )
 from .errors import StoreError
 
@@ -78,11 +78,11 @@ class JobsMixin:
 
     def _job_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         sent_ids = self._sends_for(row["channel_id"], row["message_id"])
-        jev_row = self._conn.execute(
-            sql.JEV_GET,
+        decision_row = self._conn.execute(
+            sql.DECISION_GET,
             (row["channel_id"], row["message_id"]),
         ).fetchone()
-        jev = _row_to_jev(jev_row) if jev_row is not None else None
+        jev = _row_to_decision(decision_row) if decision_row is not None else None
         return {
             "channel_id": row["channel_id"],
             "message_id": row["message_id"],

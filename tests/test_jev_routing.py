@@ -2,7 +2,7 @@
 
 Every test runs the real SQLite store and the real DB-backed
 ``ParticipationLedger`` (tmp paths) with a fake Jev adapter (scripted
-``JevDecision`` objects, never the network), a fake canonical collector
+``DecisionResult`` objects, never the network), a fake canonical collector
 (scripted snapshots), a fake native ``ThycaClient``, and a fake
 bot/source surface. No live Discord/Thyca/Jev, no real .env (all settings
 use ``_env_file=None``), no paid calls.
@@ -45,7 +45,7 @@ import pytest
 from config import Settings
 from context import ContextUnavailable, context_fingerprint
 from conversation import project_conversation_state
-from jev import JEV_MODEL, JevDecision, JevError, build_questions
+from decision import DECISION_MODEL, DecisionResult, DecisionError, build_questions
 from participation import ParticipationLedger
 from responder import Responder, ResponderError
 from source_messages import SourceDeleted
@@ -249,7 +249,7 @@ class _FakeClient:
 
 
 def _decision_for(snapshot, participation, addressee=None, noul=0.1):
-    """Build a ledger-valid JevDecision for the snapshot's real questions."""
+    """Build a ledger-valid DecisionResult for the snapshot's real questions."""
     questions = build_questions(snapshot)
     answers = {
         "addressee": {
@@ -265,10 +265,10 @@ def _decision_for(snapshot, participation, addressee=None, noul=0.1):
         },
     }
     assert set(answers) == set(questions)
-    return JevDecision(
+    return DecisionResult(
         answers=answers,
         usage={"input_tokens": 10, "output_tokens": 5},
-        model=JEV_MODEL,
+        model=DECISION_MODEL,
         latency_ms=3,
     )
 
@@ -431,7 +431,7 @@ def _responder(settings, bot=None, client=None, adapter=None, collector=None, le
         settings,
         bot,
         client=client,
-        jev_adapter=adapter,
+        decision_adapter=adapter,
         context_collector=collector,
         participation_ledger=ledger,
     )
@@ -722,14 +722,14 @@ async def test_no_daily_stop_both_classify_same_day(tmp_path):
     assert second["status"] == "sent"
     assert len(adapter.calls) == 2
     with Store.open(settings.db_path) as store:
-        assert store.jev_cost_for_day(DAY) == "0.00000084"
+        assert store.decision_cost_for_day(DAY) == "0.00000084"
 
 
 async def test_unknown_blocked_preserves_innocent_job(tmp_path):
     settings = _prepare(tmp_path)
     _append(settings)
     adapter = _FakeAdapter("respond")
-    adapter.raise_exc = JevError(kind="timeout", unknown_billing=True)
+    adapter.raise_exc = DecisionError(kind="timeout", unknown_billing=True)
     responder = _responder(settings, adapter=adapter)
     outcome = await responder.tick()
     assert outcome["status"] == "failed"
@@ -758,7 +758,7 @@ async def test_crashed_pending_worker_retries_once_then_decides(tmp_path):
     projected = _project(snapshot)
     fingerprint = context_fingerprint(projected)
     with Store.open(settings.db_path) as store:
-        store.insert_jev_pending(
+        store.insert_decision_pending(
             CHANNEL,
             SOURCE_MID,
             context_sha256=fingerprint,
@@ -774,7 +774,7 @@ async def test_crashed_pending_worker_retries_once_then_decides(tmp_path):
     assert outcome["status"] == "sent"
     assert len(adapter.calls) == 1  # exactly the one retry
     with Store.open(settings.db_path) as store:
-        assert store.get_jev(CHANNEL, SOURCE_MID)["attempts"] == 2
+        assert store.get_decision(CHANNEL, SOURCE_MID)["attempts"] == 2
 
 
 async def test_crashed_pending_attempts_two_resolves_observe(tmp_path):
@@ -787,7 +787,7 @@ async def test_crashed_pending_attempts_two_resolves_observe(tmp_path):
     projected = project_conversation_state(snapshot)
     fingerprint = context_fingerprint(projected)
     with Store.open(settings.db_path) as store:
-        store.insert_jev_pending(
+        store.insert_decision_pending(
             CHANNEL,
             SOURCE_MID,
             context_sha256=fingerprint,
@@ -795,7 +795,7 @@ async def test_crashed_pending_attempts_two_resolves_observe(tmp_path):
             author_uid=OTHER,
             attempted_day=DAY,
         )
-        store.bump_jev_retry(
+        store.bump_decision_retry(
             CHANNEL,
             SOURCE_MID,
             old_attempt_id="att1",
@@ -970,7 +970,7 @@ async def test_pre_classify_uid_binding(tmp_path):
     outcome = await responder.tick()
     assert outcome["status"] == "sent"
     with Store.open(settings.db_path) as store:
-        record = store.get_jev(CHANNEL, SOURCE_MID)
+        record = store.get_decision(CHANNEL, SOURCE_MID)
     assert record is not None
     assert record["author_uid"] == THIRD
 

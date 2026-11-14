@@ -1,7 +1,7 @@
 """Runtime SQL separation: all SQL text lives in store.queries/schema.
 
 Structural guard (not a behavior test): the logic modules
-(base/outbox/jobs/jev) must not embed SQL string literals -- every
+(base/outbox/jobs/decision) must not embed SQL string literals -- every
 ``execute`` goes through ``sql.*`` constants or the two narrow builders,
 except the pre-existing DDL migration iteration. The check anchors on
 statement-leading keywords plus SQL body structure so ordinary prose
@@ -18,7 +18,7 @@ from store import queries as sql
 from store.schema import SCHEMA_VERSION
 
 STORE_DIR = Path(__file__).resolve().parent.parent / "src" / "store"
-LOGIC_MODULES = ("base.py", "outbox.py", "jobs.py", "jev.py")
+LOGIC_MODULES = ("base.py", "outbox.py", "jobs.py", "decision.py")
 
 _LEAD = re.compile(
     r"^(SELECT|INSERT|UPDATE|DELETE|PRAGMA|BEGIN|COMMIT|ROLLBACK"
@@ -116,7 +116,7 @@ def test_representative_constants_exact():
     assert sql.TXN_COMMIT == "COMMIT;"
     assert sql.TXN_ROLLBACK == "ROLLBACK;"
     assert sql.JOB_GET == "SELECT * FROM jobs WHERE channel_id=? AND message_id=?;"
-    assert sql.JEV_GET == "SELECT * FROM jev_decisions WHERE channel_id=? AND message_id=?;"
+    assert sql.DECISION_GET == "SELECT * FROM decision_decisions WHERE channel_id=? AND message_id=?;"
     assert sql.OUTBOX_INSERT == (
         "INSERT OR IGNORE INTO outbox "
         "(seq, type, channel_id, message_id, author_uid, author_name, "

@@ -40,7 +40,7 @@ from thyca import (
 
 from .input import _validate_id_string
 
-# Canonical Jev participation set (observe never POSTs: durable zero-send
+# Canonical decision-model participation set (observe never POSTs: durable zero-send
 # terminal instead). Re-exported by responder. ``need_context`` never comes
 # from the provider (its criteria are respond|observe) but stays valid:
 # seeded flows and the agent contract reference the turn shape.

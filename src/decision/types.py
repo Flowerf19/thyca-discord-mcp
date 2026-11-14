@@ -1,19 +1,22 @@
-"""Jev shared types: constants, errors, and result/decision shapes.
+"""Decision-model shared types: constants, errors, and result shapes.
 
-Bottom of the Jev dependency graph: no imports from sibling Jev modules,
-so :mod:`jev.contract`, :mod:`jev.provider`, and :mod:`jev.adapter` can all
-depend on this module without cycles.
+Bottom of the decision-model dependency graph: no imports from sibling
+decision modules, so :mod:`decision.contract`, :mod:`decision.provider`,
+and :mod:`decision.adapter` can all depend on this module without cycles.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-JEV_MODEL = "jev-1.13.0"
-JEV_BASE_URL = "https://api.typesafe.ai"
-JEV_TIMEOUT = 10.0
+DECISION_MODEL = "jev-1.13.0"
+DECISION_BASE_URL = "https://api.typesafe.ai"
+DECISION_TIMEOUT = 10.0
+# Provider model-id grammar (jev-MAJOR.MINOR.PATCH).
+DECISION_MODEL_ID_RE = re.compile(r"jev-[0-9]+\.[0-9]+\.[0-9]+")
 
 QUESTION_IDS = (
     "addressee",
@@ -23,13 +26,13 @@ QUESTION_IDS = (
 PARTICIPATION_OPTIONS = ("respond", "observe")
 
 
-class JevDataError(ValueError):
-    """Raised when answers, usage, or a model id violate the Jev contract."""
+class DecisionDataError(ValueError):
+    """Raised when answers, usage, or a model id violate the decision contract."""
 
 
 @dataclass
-class JevError(Exception):
-    """Bounded, key-free Jev failure metadata."""
+class DecisionError(Exception):
+    """Bounded, key-free decision-model failure metadata."""
 
     kind: str  # auth | network | timeout | validation | unknown
     status: int | None = None
@@ -45,7 +48,7 @@ class JevError(Exception):
 
 
 @dataclass
-class JevProviderResult:
+class DecisionProviderResult:
     """Raw-normalized single-call result from any provider (SDK or fake)."""
 
     answers: dict
@@ -55,8 +58,8 @@ class JevProviderResult:
 
 
 @dataclass(frozen=True)
-class JevDecision:
-    """Validated single-call Jev outcome.
+class DecisionResult:
+    """Validated single-call decision-model outcome.
 
     ``sender_uid`` is trusted SDK metadata upstream (never a model vote);
     ``participation`` is the routing signal, cross-checked against
@@ -81,4 +84,4 @@ class JevDecision:
         return self.answers["participation"]["choice"]
 
 
-ProviderCallable = Callable[[dict[str, Any], dict[str, Any]], Awaitable[JevProviderResult]]
+ProviderCallable = Callable[[dict[str, Any], dict[str, Any]], Awaitable[DecisionProviderResult]]

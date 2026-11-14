@@ -41,8 +41,8 @@ FAIL_KINDS = frozenset(
         "snapshot_mismatch",
     }
 )
-JEV_STATUSES = frozenset({"pending", "decided", "failed_known", "failed_unknown"})
-JEV_PARTICIPATIONS = frozenset({"respond", "observe", "need_context"})
+DECISION_STATUSES = frozenset({"pending", "decided", "failed_known", "failed_unknown"})
+DECISION_PARTICIPATIONS = frozenset({"respond", "observe", "need_context"})
 
 # Row-level SID/day grammar (same shape as the native session store).
 # Strict validation of values also happens at the Thyca boundary; the DB
@@ -114,7 +114,7 @@ def _row_to_entry(row: sqlite3.Row) -> dict[str, Any]:
     return entry
 
 
-def _row_to_jev(row: sqlite3.Row) -> dict[str, Any]:
+def _row_to_decision(row: sqlite3.Row) -> dict[str, Any]:
     record: dict[str, Any] = {
         "channel_id": row["channel_id"],
         "message_id": row["message_id"],
@@ -167,20 +167,14 @@ class StoreBase:
             version_row = conn.execute(sql.PRAGMA_USER_VERSION).fetchone()
             version = version_row[0] if version_row is not None else 0
             if version == 0:
-                # Fresh DB (no tables yet) -> create v2 schema. A non-empty
-                # file with version 0 but pre-existing tables is also
-                # initialized idempotently; CREATE TABLE IF NOT EXISTS keeps
-                # it safe.
+                # Fresh DB -> current schema. CREATE TABLE IF NOT EXISTS keeps
+                # idempotent init safe on an empty version-0 file.
                 conn.executescript(_SCHEMA_V1_SQL + _SCHEMA_V2_SQL)
                 conn.execute(sql.STATE_ADD_SID_COLUMN)
                 conn.execute(sql.STATE_SEED)
                 conn.execute(sql.set_user_version(SCHEMA_VERSION))
             elif version == 1:
-                # v1 -> v2 migration in ONE transaction: new tables plus the
-                # nullable native_sid column. v1 outbox rows keep no job
-                # rows (deploy reseeds past old history; tests seed fresh).
-                # NOTE: executescript() commits implicitly, so the migration
-                # statements run individually inside one explicit txn.
+                # v1 -> current: add jobs/decision/session tables + native_sid.
                 conn.execute(sql.TXN_BEGIN)
                 try:
                     for stmt in _SCHEMA_V2_SQL.split(";"):
@@ -197,14 +191,29 @@ class StoreBase:
                     except Exception:
                         pass
                     raise
-                # Fail loud when the migrated shape is wrong (never proceed
-                # half-migrated).
-                cls._require_v2_tables(conn, path)
+                cls._require_schema_tables(conn, path)
+            elif version == 2:
+                # v2 -> v3: rename decision table/indexes away from jev_* names.
+                conn.execute(sql.TXN_BEGIN)
+                try:
+                    tables = {r[0] for r in conn.execute(sql.TABLES_LIST)}
+                    if "jev_decisions" in tables and "decision_decisions" not in tables:
+                        conn.execute(sql.MIGRATE_V2_RENAME_DECISION_TABLE)
+                        conn.execute(sql.MIGRATE_V2_DROP_JEV_STATUS_INDEX)
+                        conn.execute(sql.MIGRATE_V2_DROP_JEV_DAY_INDEX)
+                        conn.execute(sql.MIGRATE_V2_CREATE_DECISION_STATUS_INDEX)
+                        conn.execute(sql.MIGRATE_V2_CREATE_DECISION_DAY_INDEX)
+                    conn.execute(sql.set_user_version(SCHEMA_VERSION))
+                    conn.execute(sql.TXN_COMMIT)
+                except Exception:
+                    try:
+                        conn.execute(sql.TXN_ROLLBACK)
+                    except Exception:
+                        pass
+                    raise
+                cls._require_schema_tables(conn, path)
             elif version == SCHEMA_VERSION:
-                # v2 DB: ensure expected tables exist (fail loud, never create
-                # silently over a half-written file -- schema creation only
-                # happens on the version-0 path above).
-                cls._require_v2_tables(conn, path)
+                cls._require_schema_tables(conn, path)
                 conn.execute(sql.STATE_SEED)
             else:
                 raise StoreError(
@@ -238,7 +247,7 @@ class StoreBase:
         return cls(conn, path)
 
     @staticmethod
-    def _require_v2_tables(conn: sqlite3.Connection, path: Path) -> None:
+    def _require_schema_tables(conn: sqlite3.Connection, path: Path) -> None:
         tables = {r[0] for r in conn.execute(sql.TABLES_LIST)}
         expected_tables = (
             "outbox",
@@ -246,7 +255,7 @@ class StoreBase:
             "poll_cursors",
             "jobs",
             "sends",
-            "jev_decisions",
+            "decision_decisions",
             "sessions",
         )
         for expected in expected_tables:

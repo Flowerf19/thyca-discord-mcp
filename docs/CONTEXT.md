@@ -204,7 +204,7 @@ declaration; a delete discovered after sends fails the job.
   sender authentication or permission to export the profile. The auto-reply
   frame forbids manual profile/file access and disclosure of owner-private data
   to non-owner senders. This is agent policy, not a per-user sandbox.
-- The Jev ledger is the `jev_decisions` table inside `state.db`: decision/
+- The Jev ledger is the `decision_decisions` table inside `state.db`: decision/
   accounting metadata and a context fingerprint, not raw snapshots or message
   bodies. Job rows carry the serving native SID; per-chunk sends live in the
   `sends` table. `state.db` (plus `-wal`/`-shm` sidecars) is the only state
@@ -228,7 +228,7 @@ reported in the ledger summary for observability only.
 The 20-message default was assistant-selected under the user's
 delegation, not a number personally chosen by the user. Unknown billing
 (`pending`/`failed_unknown` anywhere in the table) GLOBALLY blocks all new
-paid calls (`jev_unknown_blocked`) until resolved — cached `decided` rows
+paid calls (`decision_unknown_blocked`) until resolved — cached `decided` rows
 still return; there is no per-source allowlist. See [the example configuration](../.env.example) and
 [README.md](../README.md) for setup and startup restrictions.
 
@@ -238,8 +238,8 @@ still return; there is no per-source allowlist. See [the example configuration](
 |---|---|
 | Canonical projection and reply status | [`conversation.py`](../src/conversation.py) |
 | Scoped collection, mandatory parent, fit, fingerprint | [`context/`](../src/context/collector.py), [`context/snapshot.py`](../src/context/snapshot.py) |
-| Jev participation adapter | [`jev/`](../src/jev/adapter.py) |
-| Durable classification/cache/accounting | [`participation/ledger.py`](../src/participation/ledger.py) over the `jev_decisions` table in [`store/`](../src/store/) |
+| Jev participation adapter | [`jev/`](../src/decision/adapter.py) |
+| Durable classification/cache/accounting | [`participation/ledger.py`](../src/participation/ledger.py) over the `decision_decisions` table in [`store/`](../src/store/) |
 | Prepaid/postpaid guards and routing | [`responder/`](../src/responder/core.py), [`responder/submit.py`](../src/responder/submit.py), [`responder/routing.py`](../src/responder/routing.py) |
 | Target-bot DM adoption (drain gate, reconcile pass, provenance) | [`responder/core.py`](../src/responder/core.py), `sessions` table in [`store/`](../src/store/); native SID/day validation at the Thyca boundary in [`thyca/validation.py`](../src/thyca/validation.py) |
 | Trusted frame and untrusted JSON rendering | [`thyca/prompt.py`](../src/thyca/prompt.py) |

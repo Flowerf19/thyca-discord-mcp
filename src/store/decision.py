@@ -6,33 +6,33 @@ from typing import Any
 
 from . import queries as sql
 from .base import (
-    JEV_PARTICIPATIONS,
+    DECISION_PARTICIPATIONS,
     _check_day,
     _now_iso,
     _require_id,
-    _row_to_jev,
+    _row_to_decision,
 )
 from .errors import StoreError
 
 
-class JevMixin:
+class DecisionMixin:
     """Jev decision rows (spend protocol)."""
 
     # -- Jev decisions --
 
-    def get_jev(self, channel_id: int, message_id: int) -> dict[str, Any] | None:
+    def get_decision(self, channel_id: int, message_id: int) -> dict[str, Any] | None:
         """Detached Jev record for a job, or None when never classified."""
         if isinstance(channel_id, bool) or not isinstance(channel_id, int) or channel_id <= 0:
             raise StoreError(f"store {self._path}: channel_id must be a positive int")
         if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
             raise StoreError(f"store {self._path}: message_id must be a positive int")
         row = self._conn.execute(
-            sql.JEV_GET,
+            sql.DECISION_GET,
             (channel_id, message_id),
         ).fetchone()
-        return None if row is None else _row_to_jev(row)
+        return None if row is None else _row_to_decision(row)
 
-    def insert_jev_pending(
+    def insert_decision_pending(
         self,
         channel_id: int,
         message_id: int,
@@ -60,7 +60,7 @@ class JevMixin:
         with self._txn():
             try:
                 self._conn.execute(
-                    sql.JEV_INSERT_PENDING,
+                    sql.DECISION_INSERT_PENDING,
                     (
                         channel_id,
                         message_id,
@@ -75,13 +75,13 @@ class JevMixin:
             except sqlite3.IntegrityError as exc:
                 raise StoreError(f"store {self._path}: cannot insert jev pending ({exc})") from None
             row = self._conn.execute(
-                sql.JEV_GET,
+                sql.DECISION_GET,
                 (channel_id, message_id),
             ).fetchone()
             assert row is not None
-            return _row_to_jev(row)
+            return _row_to_decision(row)
 
-    def bump_jev_retry(
+    def bump_decision_retry(
         self,
         channel_id: int,
         message_id: int,
@@ -103,7 +103,7 @@ class JevMixin:
         with self._txn():
             self._require_job_row(channel_id, message_id)
             cur = self._conn.execute(
-                sql.JEV_BUMP_RETRY,
+                sql.DECISION_BUMP_RETRY,
                 (
                     new_attempt_id,
                     attempted_day,
@@ -116,13 +116,13 @@ class JevMixin:
             if cur.rowcount != 1:
                 raise StoreError(f"store {self._path}: jev retry not eligible")
             row = self._conn.execute(
-                sql.JEV_GET,
+                sql.DECISION_GET,
                 (channel_id, message_id),
             ).fetchone()
             assert row is not None
-            return _row_to_jev(row)
+            return _row_to_decision(row)
 
-    def resolve_jev(
+    def resolve_decision(
         self,
         channel_id: int,
         message_id: int,
@@ -145,7 +145,7 @@ class JevMixin:
         if status not in ("decided", "failed_known", "failed_unknown"):
             raise StoreError(f"store {self._path}: invalid jev status {status!r}")
         if status == "decided":
-            if participation not in JEV_PARTICIPATIONS:
+            if participation not in DECISION_PARTICIPATIONS:
                 raise StoreError(f"store {self._path}: decided jev needs participation")
             for name, value in (("input_tokens", input_tokens), ("output_tokens", output_tokens)):
                 if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -167,7 +167,7 @@ class JevMixin:
         with self._txn():
             self._require_job_row(channel_id, message_id)
             cur = self._conn.execute(
-                sql.JEV_RESOLVE,
+                sql.DECISION_RESOLVE,
                 (
                     status,
                     participation,
@@ -183,13 +183,13 @@ class JevMixin:
             if cur.rowcount != 1:
                 raise StoreError(f"store {self._path}: jev resolve not eligible")
             row = self._conn.execute(
-                sql.JEV_GET,
+                sql.DECISION_GET,
                 (channel_id, message_id),
             ).fetchone()
             assert row is not None
-            return _row_to_jev(row)
+            return _row_to_decision(row)
 
-    def mark_jev_observe(
+    def mark_decision_observe(
         self,
         channel_id: int,
         message_id: int,
@@ -209,28 +209,28 @@ class JevMixin:
         """
         with self._txn():
             row = self._require_job_row(channel_id, message_id)
-            jev_row = self._conn.execute(
-                sql.JEV_GET,
+            decision_row = self._conn.execute(
+                sql.DECISION_GET,
                 (channel_id, message_id),
             ).fetchone()
-            if jev_row is None:
+            if decision_row is None:
                 raise StoreError(f"store {self._path}: no jev row to observe")
             if (
-                jev_row["status"] == "decided"
-                and jev_row["participation"] == "observe"
+                decision_row["status"] == "decided"
+                and decision_row["participation"] == "observe"
                 and row["stage"] == "done"
                 and row["outcome"] == "observed"
             ):
                 # Idempotent early return: the single exit COMMIT covers it,
                 # so no mid-body COMMIT is needed.
-                return _row_to_jev(jev_row)
+                return _row_to_decision(decision_row)
             for name, value in (("input_tokens", input_tokens), ("output_tokens", output_tokens)):
                 if value is not None and (
                     isinstance(value, bool) or not isinstance(value, int) or value < 0
                 ):
                     raise StoreError(f"store {self._path}: invalid {name}")
             cur = self._conn.execute(
-                sql.JEV_OBSERVE,
+                sql.DECISION_OBSERVE,
                 (input_tokens, output_tokens, _now_iso(), channel_id, message_id),
             )
             if cur.rowcount != 1:
@@ -245,16 +245,16 @@ class JevMixin:
                     f"store {self._path}: cannot observe job in stage {row['stage']!r}"
                 )
             updated = self._conn.execute(
-                sql.JEV_GET,
+                sql.DECISION_GET,
                 (channel_id, message_id),
             ).fetchone()
             assert updated is not None
-            return _row_to_jev(updated)
+            return _row_to_decision(updated)
 
-    def jev_cost_for_day(self, day: str) -> str:
+    def decision_cost_for_day(self, day: str) -> str:
         """Canonical cost string for one billing day (decided + known + lower-bound)."""
         _check_day(day, self._path)
-        rows = self._conn.execute(sql.JEV_COST_ROWS, (day,)).fetchall()
+        rows = self._conn.execute(sql.DECISION_COST_ROWS, (day,)).fetchall()
         total = sum((r["input_tokens"] for r in rows), Decimal("0"))
         # Fixed $0.042/1M input tokens; canonical plain Decimal, "0" for zero.
         cost = total * Decimal("0.000000042")
@@ -262,7 +262,7 @@ class JevMixin:
             return "0"
         return format(cost.normalize(), "f")
 
-    def jev_unknown_blocked(self) -> bool:
+    def decision_unknown_blocked(self) -> bool:
         """True when a ``pending``/``failed_unknown`` row blocks new paid calls.
 
         Any orphan/active ``pending`` means billing is unknown too, so new
@@ -270,5 +270,5 @@ class JevMixin:
         caller's own ``pending`` is handled by the one-retry rule, not by
         an exclusion here: the fresh-key scan covers every row.
         """
-        row = self._conn.execute(sql.JEV_BLOCKED_COUNT).fetchone()
+        row = self._conn.execute(sql.DECISION_BLOCKED_COUNT).fetchone()
         return bool(row[0])

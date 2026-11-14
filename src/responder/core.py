@@ -17,7 +17,7 @@ with no manual delegate step. Old sessions are never deleted.
 
 Durability: all state lives in the single SQLite store
 (:mod:`store`); every mutation is a short explicit transaction, never
-held across an ``await`` (Jev paid call, Thyca POST, and Discord send sit
+held across an ``await`` (decision-model paid call, Thyca POST, and Discord send sit
 between transactions by design). Single-process / single-loop only. No
 threads, no new deps.
 
@@ -48,7 +48,7 @@ import discord
 
 from config import Settings
 from context import build_context_collector
-from jev import JevAdapter
+from decision import DecisionAdapter
 from participation import ParticipationLedger
 from source_messages import SourceDeleted, build_source_checker
 from store import Store, StoreError
@@ -87,7 +87,7 @@ _MID_FLIGHT_STAGES = frozenset({"submitted", "sent"})
 _ALL_TERMINAL = frozenset({"done", "skipped", "failed"})
 _SAFE_TERMINAL = _ALL_TERMINAL
 
-# Jev routing: participation values that POST to native Thyca. ``observe``
+# Decision-model routing: participation values that POST to native Thyca. ``observe``
 # never POSTs (durable zero-send terminal instead).
 _ROUTED_POST_PARTICIPATIONS = frozenset({"respond", "need_context"})
 # _VALID_PARTICIPATIONS canonical in responder.routing; _sha256_hex canonical
@@ -137,7 +137,7 @@ class Responder(ResponderSubmitMixin, ResponderRoutingMixin):
         *,
         client: ThycaClient | Any | None = None,
         source_checker: Any | None = None,
-        jev_adapter: Any | None = None,
+        decision_adapter: Any | None = None,
         context_collector: Any | None = None,
         participation_ledger: Any | None = None,
         session_day_provider: Callable[[], str] | None = None,
@@ -189,18 +189,22 @@ class Responder(ResponderSubmitMixin, ResponderRoutingMixin):
             )
         else:
             self._client = client
-        # Jev routing dependencies (no opt-out, no legacy fallback): injected
+        # Decision-model routing (no opt-out, no legacy fallback): injected
         # fakes in tests, real path by default. Built LAST so existing
         # client validations keep their error precedence.
-        if jev_adapter is None:
-            key = settings.typesafe_api_key
+        if decision_adapter is None:
+            key = settings.decision_api_key
             if key is None:
-                raise ResponderError("jev api key missing; configure typesafe_api_key")
-            self._jev_adapter: Any = JevAdapter(api_key=key.get_secret_value())
+                raise ResponderError("decision api key missing; configure decision_api_key")
+            self._decision_adapter: Any = DecisionAdapter(
+                api_key=key.get_secret_value(),
+                base_url=settings.decision_base_url,
+                model=settings.decision_model,
+            )
         else:
-            if not callable(getattr(jev_adapter, "decide", None)):
-                raise ResponderError("jev_adapter must provide async decide(state)")
-            self._jev_adapter = jev_adapter
+            if not callable(getattr(decision_adapter, "decide", None)):
+                raise ResponderError("decision_adapter must provide async decide(state)")
+            self._decision_adapter = decision_adapter
         if context_collector is None:
             self._context_collector: Any = build_context_collector(
                 bot,
@@ -218,7 +222,10 @@ class Responder(ResponderSubmitMixin, ResponderRoutingMixin):
             # marker, no binding dance, no loss guard -- one database
             # deletes that failure class by construction). The ledger takes
             # no SID: per-record SID validation died with the split files.
-            self._participation_ledger: Any = ParticipationLedger(settings.db_path)
+            self._participation_ledger: Any = ParticipationLedger(
+                settings.db_path,
+                expected_model=settings.decision_model,
+            )
             self._participation_owned = True
         else:
             if not callable(getattr(participation_ledger, "classify", None)):

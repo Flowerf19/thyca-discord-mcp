@@ -2,7 +2,7 @@
 
 Every test runs the real SQLite store and the real DB-backed
 ``ParticipationLedger`` (tmp paths) with a fake Jev adapter (scripted
-``JevDecision`` objects, never the network), a fake canonical collector
+``DecisionResult`` objects, never the network), a fake canonical collector
 (scripted snapshots), a fake native ``ThycaClient``, and a fake
 bot/source surface. No live Discord/Thyca/Jev, no real .env.
 
@@ -31,7 +31,7 @@ import pytest
 from config import Settings
 from context import ContextUnavailable
 from conversation import project_conversation_state
-from jev import JEV_MODEL, JevDecision, build_questions
+from decision import DECISION_MODEL, DecisionResult, build_questions
 from participation import ParticipationLedger
 from responder import Responder, ResponderError
 from source_messages import SourceDeleted, SourceUnavailable
@@ -216,10 +216,10 @@ def _decision_for(snapshot, participation):
         },
     }
     assert set(answers) == set(questions)
-    return JevDecision(
+    return DecisionResult(
         answers=answers,
         usage={"input_tokens": 10, "output_tokens": 5},
-        model=JEV_MODEL,
+        model=DECISION_MODEL,
         latency_ms=3,
     )
 
@@ -319,7 +319,7 @@ def _responder(settings, **overrides):
     kwargs = {
         "client": _FakeClient(),
         "source_checker": _checker(),
-        "jev_adapter": _FakeAdapter("respond"),
+        "decision_adapter": _FakeAdapter("respond"),
         "context_collector": _FakeCollector(),
     }
     kwargs.update(overrides)
@@ -355,7 +355,7 @@ def test_constructor_missing_sid_fails_without_reset(tmp_path):
             _FakeBot(),
             client=_FakeClient(),
             source_checker=_checker(),
-            jev_adapter=_FakeAdapter(),
+            decision_adapter=_FakeAdapter(),
             context_collector=_FakeCollector(),
             participation_ledger=ParticipationLedger(settings.db_path),
         )
@@ -392,13 +392,13 @@ def test_constructor_sweeps_submitted_once_queued_resumes(tmp_path):
 
 def test_constructor_rejects_adapter_without_decide(tmp_path):
     settings = _prepare(tmp_path)
-    with pytest.raises(ResponderError, match="jev_adapter must provide async decide"):
+    with pytest.raises(ResponderError, match="decision_adapter must provide async decide"):
         Responder(
             settings,
             _FakeBot(),
             client=_FakeClient(),
             source_checker=_checker(),
-            jev_adapter=object(),
+            decision_adapter=object(),
             context_collector=_FakeCollector(),
             participation_ledger=ParticipationLedger(settings.db_path),
         )
@@ -413,7 +413,7 @@ async def test_prompt_json_is_projected_snapshot_with_stop_guards(tmp_path):
     client = _FakeClient()
     adapter = _FakeAdapter("respond")
     _wire_send(client, settings)
-    responder = _responder(settings, client=client, jev_adapter=adapter)
+    responder = _responder(settings, client=client, decision_adapter=adapter)
     await responder.tick()
     (sid, text) = client.submit_calls[0]
     assert sid == FAKE_SID
@@ -441,7 +441,7 @@ async def test_prompt_oversize_content_fails_closed(tmp_path):
     _append(settings, content="x" * 9000)
     client = _FakeClient()
     adapter = _FakeAdapter("respond")
-    responder = _responder(settings, client=client, jev_adapter=adapter)
+    responder = _responder(settings, client=client, decision_adapter=adapter)
     outcome = await responder.tick()
     assert outcome["status"] == "failed"
     assert outcome["reason"] == "snapshot_oversize"
@@ -636,7 +636,7 @@ async def test_legacy_frame_resolves_actual_bot_flag(tmp_path):
         bot,
         client=_FakeClient(),
         source_checker=_checker(),
-        jev_adapter=_FakeAdapter(),
+        decision_adapter=_FakeAdapter(),
         context_collector=_FakeCollector(),
         participation_ledger=ParticipationLedger(settings.db_path),
     )
@@ -728,7 +728,7 @@ async def test_owner_message_one_post_completes_sent(tmp_path):
     client = _FakeClient()
     adapter = _FakeAdapter("respond")
     _wire_send(client, settings)
-    responder = _responder(settings, client=client, jev_adapter=adapter)
+    responder = _responder(settings, client=client, decision_adapter=adapter)
     outcome = await responder.tick()
     assert outcome["status"] == "sent"
     assert outcome["acked"] == entry["seq"]
@@ -761,7 +761,7 @@ async def test_observe_terminal_zero_post_safe_ack(tmp_path):
     settings = _prepare(tmp_path)
     entry = _append(settings)
     client = _FakeClient()
-    responder = _responder(settings, client=client, jev_adapter=_FakeAdapter("observe"))
+    responder = _responder(settings, client=client, decision_adapter=_FakeAdapter("observe"))
     outcome = await responder.tick()
     assert outcome["status"] == "observed"
     assert outcome["acked"] == entry["seq"]
@@ -776,7 +776,7 @@ async def test_completed_turn_no_outcome_fails_closed(tmp_path):
     settings = _prepare(tmp_path)
     _append(settings)
     client = _FakeClient()
-    responder = _responder(settings, client=client, jev_adapter=_FakeAdapter("respond"))
+    responder = _responder(settings, client=client, decision_adapter=_FakeAdapter("respond"))
     outcome = await responder.tick()
     assert outcome["status"] == "failed"
     assert outcome["reason"] == "turn_no_outcome"
@@ -802,7 +802,7 @@ async def test_terminal_no_reply_during_post_completes(tmp_path):
         }
 
     client.submit_fn = submit
-    responder = _responder(settings, client=client, jev_adapter=_FakeAdapter("respond"))
+    responder = _responder(settings, client=client, decision_adapter=_FakeAdapter("respond"))
     outcome = await responder.tick()
     assert outcome["status"] == "no_reply"
     assert outcome["acked"] == entry["seq"]
@@ -1034,7 +1034,7 @@ async def test_gate_snapshot_mismatch_blocks_before_post(tmp_path):
 
     client.snapshot_fn = mismatch
     adapter = _FakeAdapter("respond")
-    responder = _responder(settings, client=client, jev_adapter=adapter)
+    responder = _responder(settings, client=client, decision_adapter=adapter)
     outcome = await responder.tick()
     assert outcome["status"] == "pending"
     assert outcome["reason"] == "snapshot_mismatch"
@@ -1085,7 +1085,7 @@ async def test_deleted_source_before_submit_skips_zero_work(tmp_path):
     client = _FakeClient()
     adapter = _FakeAdapter("respond")
     responder = _responder(
-        settings, client=client, jev_adapter=adapter, source_checker=_checker(deleted={701})
+        settings, client=client, decision_adapter=adapter, source_checker=_checker(deleted={701})
     )
     outcome = await responder.tick()
     assert outcome["status"] == "skipped"
@@ -1107,7 +1107,7 @@ async def test_deleted_after_paid_classify_skips_no_native_work(tmp_path):
             return None
         raise SourceDeleted("gone during classify")
 
-    responder = _responder(settings, client=client, jev_adapter=adapter, source_checker=flaky)
+    responder = _responder(settings, client=client, decision_adapter=adapter, source_checker=flaky)
     outcome = await responder.tick()
     assert outcome["status"] == "skipped"
     assert outcome["reason"] == "source_deleted"
@@ -1187,7 +1187,7 @@ async def test_durable_skip_wins_over_fingerprint_mismatch_no_post(tmp_path):
         return await inner(entry)
 
     responder = _responder(
-        settings, client=client, jev_adapter=adapter, context_collector=skip_then_collect
+        settings, client=client, decision_adapter=adapter, context_collector=skip_then_collect
     )
     outcome = await responder.tick()
     assert outcome["status"] == "skipped"
@@ -1230,7 +1230,7 @@ async def test_proven_edit_after_classify_skips_without_post(tmp_path):
     collector.script = [None, ("edit", "changed text")]  # post-paid refresh sees the edit
     adapter = _FakeAdapter("respond")
     responder = _responder(
-        settings, client=client, jev_adapter=adapter, context_collector=collector
+        settings, client=client, decision_adapter=adapter, context_collector=collector
     )
     outcome = await responder.tick()
     assert outcome["status"] == "skipped"
@@ -1265,7 +1265,7 @@ async def test_context_unavailable_holds_pending_zero_paid_work(tmp_path):
     collector = _FakeCollector()
     collector.script = ["unavailable"]
     responder = _responder(
-        settings, client=client, jev_adapter=adapter, context_collector=collector
+        settings, client=client, decision_adapter=adapter, context_collector=collector
     )
     outcome = await responder.tick()
     assert outcome["status"] == "pending"
@@ -1285,7 +1285,7 @@ async def test_first_tick_converges_empty_store_to_dm(tmp_path, capsys):
         _FakeBot(),
         client=client,
         source_checker=_checker(),
-        jev_adapter=_FakeAdapter(),
+        decision_adapter=_FakeAdapter(),
         context_collector=_FakeCollector(),
         participation_ledger=ParticipationLedger(settings.db_path),
         session_day_provider=lambda: FAKE_DAY,

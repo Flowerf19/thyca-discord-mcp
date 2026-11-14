@@ -3,7 +3,7 @@
 All ``SELECT``/``INSERT``/``UPDATE`` statements, ``PRAGMA``s, and
 transaction control (``BEGIN``/``COMMIT``/``ROLLBACK``) executed by
 :mod:`store.base`, :mod:`store.outbox`, :mod:`store.jobs`, and
-:mod:`store.jev` live here, separated from validation and execution
+:mod:`store.decision` live here, separated from validation and execution
 logic. DDL stays in :mod:`store.schema`. The two pre-existing dynamic
 statements (the ``user_version`` pragma and the variable stage
 ``IN``-list) get narrowly scoped builders that preserve the original
@@ -137,35 +137,46 @@ SESSION_UPSERT = (
     " adopted_at=excluded.adopted_at;"
 )
 
-# -- jev decisions --
+# -- decision rows --
 
-JEV_GET = "SELECT * FROM jev_decisions WHERE channel_id=? AND message_id=?;"
-JEV_INSERT_PENDING = (
-    "INSERT INTO jev_decisions (channel_id, message_id, context_sha256,"
+# v2 -> v3 rename (old table/index names only appear here).
+MIGRATE_V2_RENAME_DECISION_TABLE = "ALTER TABLE jev_decisions RENAME TO decision_decisions;"
+MIGRATE_V2_DROP_JEV_STATUS_INDEX = "DROP INDEX IF EXISTS jev_status;"
+MIGRATE_V2_DROP_JEV_DAY_INDEX = "DROP INDEX IF EXISTS jev_day;"
+MIGRATE_V2_CREATE_DECISION_STATUS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS decision_status ON decision_decisions(status);"
+)
+MIGRATE_V2_CREATE_DECISION_DAY_INDEX = (
+    "CREATE INDEX IF NOT EXISTS decision_day ON decision_decisions(attempted_day);"
+)
+
+DECISION_GET = "SELECT * FROM decision_decisions WHERE channel_id=? AND message_id=?;"
+DECISION_INSERT_PENDING = (
+    "INSERT INTO decision_decisions (channel_id, message_id, context_sha256,"
     " status, attempts, attempt_id, author_uid, attempted_day,"
     " created_at, updated_at)"
     " VALUES (?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?);"
 )
-JEV_BUMP_RETRY = (
-    "UPDATE jev_decisions SET attempts=2, attempt_id=?, attempted_day=?,"
+DECISION_BUMP_RETRY = (
+    "UPDATE decision_decisions SET attempts=2, attempt_id=?, attempted_day=?,"
     " updated_at=? WHERE channel_id=? AND message_id=? AND status='pending'"
     " AND attempt_id=? AND attempts < 2;"
 )
-JEV_RESOLVE = (
-    "UPDATE jev_decisions SET status=?, participation=?, input_tokens=?,"
+DECISION_RESOLVE = (
+    "UPDATE decision_decisions SET status=?, participation=?, input_tokens=?,"
     " output_tokens=?, answers_json=?, updated_at=?"
     " WHERE channel_id=? AND message_id=? AND status='pending' AND attempt_id=?;"
 )
-JEV_OBSERVE = (
-    "UPDATE jev_decisions SET status='decided', participation='observe',"
+DECISION_OBSERVE = (
+    "UPDATE decision_decisions SET status='decided', participation='observe',"
     " input_tokens=?, output_tokens=?, updated_at=?"
     " WHERE channel_id=? AND message_id=? AND status='pending';"
 )
-JEV_COST_ROWS = (
-    "SELECT input_tokens FROM jev_decisions WHERE attempted_day=?"
+DECISION_COST_ROWS = (
+    "SELECT input_tokens FROM decision_decisions WHERE attempted_day=?"
     " AND status IN ('decided','failed_known','failed_unknown')"
     " AND input_tokens IS NOT NULL;"
 )
-JEV_BLOCKED_COUNT = (
-    "SELECT COUNT(*) FROM jev_decisions WHERE status IN ('pending','failed_unknown');"
+DECISION_BLOCKED_COUNT = (
+    "SELECT COUNT(*) FROM decision_decisions WHERE status IN ('pending','failed_unknown');"
 )

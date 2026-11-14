@@ -29,7 +29,7 @@ Schema v2:
   replies); there is no single ``sent_message_id`` column. The worker
   knows ">=1 send + turn ended", never "all chunks" -- the accepted
   best-effort trade.
-- ``jev_decisions``: ``PRIMARY KEY (channel_id, message_id)`` FK->jobs.
+- ``decision_decisions``: ``PRIMARY KEY (channel_id, message_id)`` FK->jobs.
   Keyed by message only (never context hash): a second paid call for the
   same message when context changes is forbidden. ``context_sha256`` is a
   checked column on cache hits. Statuses
@@ -76,13 +76,13 @@ from pathlib import Path
 from typing import Any
 
 from .base import StoreBase
+from .decision import DecisionMixin
 from .errors import StoreError  # noqa: F401 - canonical re-export
-from .jev import JevMixin
 from .jobs import JobsMixin
 from .outbox import OutboxMixin
 
 
-class Store(OutboxMixin, JobsMixin, JevMixin, StoreBase):
+class Store(OutboxMixin, JobsMixin, DecisionMixin, StoreBase):
     """One SQLite connection; all mutations are short explicit transactions."""
 
 

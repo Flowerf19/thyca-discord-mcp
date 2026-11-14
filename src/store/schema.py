@@ -2,7 +2,7 @@ from __future__ import annotations
 
 """SQLite DDL for the store (schema text only; no code)."""
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA_V1_SQL = """
 CREATE TABLE IF NOT EXISTS outbox (
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS sends (
     PRIMARY KEY (channel_id, message_id, sent_message_id),
     FOREIGN KEY (channel_id, message_id) REFERENCES jobs(channel_id, message_id)
 );
-CREATE TABLE IF NOT EXISTS jev_decisions (
+CREATE TABLE IF NOT EXISTS decision_decisions (
     channel_id INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
     context_sha256 TEXT NOT NULL,
@@ -78,8 +78,8 @@ CREATE TABLE IF NOT EXISTS jev_decisions (
     PRIMARY KEY (channel_id, message_id),
     FOREIGN KEY (channel_id, message_id) REFERENCES jobs(channel_id, message_id)
 );
-CREATE INDEX IF NOT EXISTS jev_status ON jev_decisions(status);
-CREATE INDEX IF NOT EXISTS jev_day ON jev_decisions(attempted_day);
+CREATE INDEX IF NOT EXISTS decision_status ON decision_decisions(status);
+CREATE INDEX IF NOT EXISTS decision_day ON decision_decisions(attempted_day);
 CREATE TABLE IF NOT EXISTS sessions (
     day TEXT PRIMARY KEY,
     native_sid TEXT NOT NULL,
