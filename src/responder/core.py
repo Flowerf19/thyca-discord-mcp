@@ -30,9 +30,10 @@ re-POSTs them); ``queued`` jobs resume normally.
 
 No work happens on import: constructing :class:`Responder` opens the
 store (quick_check + user_version gate, fail loud), runs the restart
-sweep once, and loads the serving SID (missing FAILS, never
-auto-creates). Network happens only inside ``tick`` via the injected
-:class:`ThycaClient` (or a fake in tests).
+sweep once, and loads any stored serving id (``None`` until the first
+Thyca DM adoption on ``tick``). Thyca owns the conversation; this
+worker never invents a session. Network happens only inside ``tick``
+via the injected :class:`ThycaClient` (or a fake in tests).
 """
 
 from __future__ import annotations
@@ -61,6 +62,7 @@ from thyca import (
 )
 
 from .input import (
+    DecisionKeyMissingError,
     ResponderError,
     _is_strict_int,
     _is_strict_positive_int,
@@ -111,9 +113,14 @@ def _is_transient_native_error(exc: ThycaClientError) -> bool:
     tick. Definitive failures (malformed shapes, 400s, verify mismatch,
     store refusals) fail closed instead.
     """
-    from thyca import ThycaBusyError, ThycaProtocolError, ThycaSubmissionUncertainError
+    from thyca import (
+        ThycaBusyError,
+        ThycaProtocolError,
+        ThycaSubmissionUncertainError,
+        ThycaVaultLockedError,
+    )
 
-    if isinstance(exc, (ThycaSubmissionUncertainError, ThycaBusyError)):
+    if isinstance(exc, (ThycaSubmissionUncertainError, ThycaBusyError, ThycaVaultLockedError)):
         return True
     return isinstance(exc, ThycaProtocolError) and exc.reason in (
         "timeout",
@@ -165,20 +172,20 @@ class Responder(ResponderSubmitMixin, ResponderRoutingMixin):
             self._source_checker = source_checker
         # Startup: open the store (quick_check + user_version gate, fail
         # loud on corruption -- never auto-reset), run the restart sweep
-        # ONCE (submitted -> failed; queued resumes), then load the serving
-        # SID (missing FAILS -- deploy seeds past old history; never
-        # auto-create). The sweep lives here, not in Store.open: opens
-        # happen per operation, and sweeping on every open would fail live
-        # submitted jobs.
+        # ONCE (submitted -> failed; queued resumes), then load any stored
+        # serving id. Missing is OK: the first tick adopts Thyca's target
+        # bot DM. Corrupt grammar still fails closed. The sweep lives here,
+        # not in Store.open: opens happen per operation, and sweeping on
+        # every open would fail live submitted jobs.
         try:
             with Store.open(settings.db_path) as _store:
                 _store.sweep_submitted_failed()
                 stored_sid = _store.get_native_sid()
         except StoreError:
             raise
-        if stored_sid is None or validate_native_sid(stored_sid) is None:
-            raise ResponderError("native session not seeded; adopt before start")
-        self._native_sid = stored_sid
+        if stored_sid is not None and validate_native_sid(stored_sid) is None:
+            raise ResponderError("stored native_sid is invalid")
+        self._native_sid: str | None = stored_sid
         # Deferral note day: a transient DM-resolve failure warns once per
         # logical day (never 1 Hz spam); a new day re-arms automatically.
         self._target_deferred_day: str | None = None
@@ -195,7 +202,9 @@ class Responder(ResponderSubmitMixin, ResponderRoutingMixin):
         if decision_adapter is None:
             key = settings.decision_api_key
             if key is None:
-                raise ResponderError("decision api key missing; configure decision_api_key")
+                raise DecisionKeyMissingError(
+                    "decision api key missing; set DECISION_API_KEY in Thyca Vault for auto-reply"
+                )
             self._decision_adapter: Any = DecisionAdapter(
                 api_key=key.get_secret_value(),
                 base_url=settings.decision_base_url,
@@ -238,7 +247,7 @@ class Responder(ResponderSubmitMixin, ResponderRoutingMixin):
         return self._settings
 
     @property
-    def native_sid(self) -> str:
+    def native_sid(self) -> str | None:
         return self._native_sid
 
     def _bot_uid(self) -> int:

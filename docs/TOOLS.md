@@ -64,8 +64,8 @@ summarizing is the agent's job when it reads the outbox.
 - `remove_poll_task(name)` stops + removes a task but **keeps the channel cursor**,
   so re-adding resumes where it left off. Removing `heartbeat` is refused.
 - Task definitions are memory-only (lost on restart, not restored); poll cursors
-  persist in `state.db`. Single writer: one process / one loop, enforced by the
-  lock beside `state.db`.
+  persist in `data/<target_bot_id>/state.db` (or `DB_PATH`). Single writer: one
+  process / one loop per store, enforced by `.discord_mcp.lock` beside `state.db`.
 - A corrupt database fails loudly at open (quick_check + version gate) and
   ack/poll paths refuse to write — state is never silently reset. Restart
   recovery is explicit and runs once at worker startup: jobs left `submitted`
@@ -98,8 +98,8 @@ summarizing is the agent's job when it reads the outbox.
   never deleted. A turn posted into the DM runs as that bot, so the user reads
   auto-replies in the bot's DM chat. The audit tag stays the target bot id
   (audit label != native ID).
-  Session identity is the current SID, never the native display title (cosmetic,
-  renamable in the native UI).
+  The serving ID is the bot's DM id (`TARGET_BOT_ID`); the native display title
+  is cosmetic and ignored.
 
 > Operator safer-start prompt: have the agent read this whole file first, then
 > verify every Discord sender with MCP `whoami(author_uid)` on the metadata UID,
@@ -157,8 +157,9 @@ while `queued` jobs resume normally.
   ≥ 30 s (default 30.0 s); control is via the existing task tools and native loop
   flags, not new CLI subcommands.
 - Startup discipline: corrupt `state.db` fails closed at open (never auto-reset,
-  never auto-seed — the worker requires a seeded native session). Historical
-  one-time seed note (COMPLETED:
+  never auto-seed). If `DECISION_API_KEY` is unset, the server runs in
+  **tools + outbox mode** (31 tools + outbox capture + `heartbeat`, with
+  `auto-reply` and `auto-reply-recovery` disabled). Historical one-time seed note (COMPLETED:
   historical MID index at baseline ACK 21 + exactly the two authorized SKIPs,
   seq 22 / `1556471434610483303` and seq 23 / `1556471963957067780`, ACK 23)
   — do NOT rerun it, and do NOT rerun the helper dry-run (it rejects when

@@ -29,6 +29,10 @@ class ResponderError(ValueError):
     """Coarse responder failure (never carries raw bodies or provider text)."""
 
 
+class DecisionKeyMissingError(ResponderError):
+    """Raised when DECISION_API_KEY is absent so server can run in tools-only mode."""
+
+
 def validate_entry(entry: Any, *, bot_uid: int, owner_uid: int) -> dict[str, Any]:
     """Strict source-frame validation BEFORE any return/side effect.
 

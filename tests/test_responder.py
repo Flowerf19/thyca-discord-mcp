@@ -33,7 +33,7 @@ from context import ContextUnavailable
 from conversation import project_conversation_state
 from decision import DECISION_MODEL, DecisionResult, build_questions
 from participation import ParticipationLedger
-from responder import Responder, ResponderError
+from responder import DecisionKeyMissingError, Responder, ResponderError
 from source_messages import SourceDeleted, SourceUnavailable
 from store import Store, StoreError, append_entry, read_entries
 from thyca import (
@@ -41,6 +41,7 @@ from thyca import (
     ThycaClientError,
     ThycaProtocolError,
     ThycaSubmissionUncertainError,
+    ThycaVaultLockedError,
 )
 
 BOT_UID = 111
@@ -48,8 +49,8 @@ OWNER_UID = 222
 OTHER_UID = 999
 GUILD_ID = 333
 CHANNEL_ID = 444
-FAKE_SID = "2026-01-02T03-04-05_ab12"
-FAKE_SID2 = "2026-01-03T04-05-06_cd34"
+FAKE_SID = "march7th"
+FAKE_SID2 = "scout"
 FAKE_DAY = "2026-01-02"
 SENT_MID = 9001
 
@@ -346,20 +347,19 @@ def test_import_has_no_side_effects(tmp_path):
     }
 
 
-def test_constructor_missing_sid_fails_without_reset(tmp_path):
+def test_constructor_missing_sid_allows_thyca_adoption(tmp_path):
     settings = _settings(tmp_path)
     assert not settings.db_path.exists()
-    with pytest.raises(ResponderError, match="native session not seeded"):
-        Responder(
-            settings,
-            _FakeBot(),
-            client=_FakeClient(),
-            source_checker=_checker(),
-            decision_adapter=_FakeAdapter(),
-            context_collector=_FakeCollector(),
-            participation_ledger=ParticipationLedger(settings.db_path),
-        )
-    # Fail loud, never auto-create: the store exists now but holds no SID.
+    responder = Responder(
+        settings,
+        _FakeBot(),
+        client=_FakeClient(),
+        source_checker=_checker(),
+        decision_adapter=_FakeAdapter(),
+        context_collector=_FakeCollector(),
+        participation_ledger=ParticipationLedger(settings.db_path),
+    )
+    assert responder.native_sid is None
     with Store.open(settings.db_path) as store:
         assert store.get_native_sid() is None
 
@@ -367,7 +367,8 @@ def test_constructor_missing_sid_fails_without_reset(tmp_path):
 def test_constructor_bad_sid_fails_loud(tmp_path):
     settings = _prepare(tmp_path)
     with Store.open(settings.db_path) as store:
-        store._conn.execute("UPDATE state SET native_sid='bogus' WHERE id=1;")
+        # Must not match bot-id or legacy SID grammar.
+        store._conn.execute("UPDATE state SET native_sid='NOT VALID' WHERE id=1;")
     # Fail loud via StoreError (never auto-create, never reset): the raw
     # get_native_sid check rejects the corrupt SID at open.
     with pytest.raises(StoreError, match="bad native_sid"):
@@ -1507,3 +1508,38 @@ def test_job_rows_carry_no_content_column(tmp_path):
     with Store.open(settings.db_path) as store:
         cols = [r["name"] for r in store._conn.execute("PRAGMA table_info(jobs);")]
     assert "content" not in cols
+
+
+def test_missing_decision_api_key_raises_decision_key_missing_error(tmp_path):
+    settings = _prepare(tmp_path, decision_api_key=None)
+    with pytest.raises(DecisionKeyMissingError, match="DECISION_API_KEY"):
+        Responder(settings, _FakeBot())
+
+
+async def test_vault_locked_423_defers_dm_adoption_and_requeues_submit(tmp_path):
+    settings = _prepare(tmp_path)
+    _append(settings, message_id=701)
+
+    class _LockedDmClient(_FakeClient):
+        async def get_bot_dm(self, bot_id):
+            raise ThycaVaultLockedError(status_code=423)
+
+    responder_dm = _responder(settings, client=_LockedDmClient())
+    deferred = await responder_dm.tick()
+    assert deferred["status"] == "pending"
+    assert deferred["reason"] == "target_dm_deferred"
+
+    client = _FakeClient(dm_sid=FAKE_SID)
+
+    async def _locked_submit(sid, text):
+        raise ThycaVaultLockedError(status_code=423)
+
+    client.submit_fn = _locked_submit
+    responder_sub = _responder(settings, client=client)
+    outcome = await responder_sub.tick()
+    assert outcome["status"] == "pending"
+    assert outcome["reason"] == "vault_locked_requeued"
+    assert outcome["error_status"] == 423
+    job = _job(settings, 701)
+    assert job["stage"] == "queued"
+    assert job["job_ref"] is None

@@ -53,6 +53,13 @@ class ThycaBusyError(ThycaClientError):
         super().__init__("busy", status_code=status_code, reason="http_409")
 
 
+class ThycaVaultLockedError(ThycaClientError):
+    """Native 423: Thyca Vault is locked. Transient; defer/requeue without failing."""
+
+    def __init__(self, *, status_code: int | None = 423) -> None:
+        super().__init__("vault_locked", status_code=status_code, reason="http_423")
+
+
 class ThycaSubmissionUncertainError(ThycaClientError):
     """POST timeout/disconnect: native may still be running. Do not retry."""
 

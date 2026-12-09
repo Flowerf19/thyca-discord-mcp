@@ -44,10 +44,7 @@ FAIL_KINDS = frozenset(
 DECISION_STATUSES = frozenset({"pending", "decided", "failed_known", "failed_unknown"})
 DECISION_PARTICIPATIONS = frozenset({"respond", "observe", "need_context"})
 
-# Row-level SID/day grammar (same shape as the native session store).
-# Strict validation of values also happens at the Thyca boundary; the DB
-# layer enforces the grammar again so a corrupt row fails loudly here.
-_SID_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}_[0-9a-f]{4}$")
+_BOT_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _REQUIRED_ENTRY_FIELDS = (
@@ -71,8 +68,12 @@ def _require_id(name: str, value: Any, path: Path) -> int:
     return value
 
 
+def _is_serving_id(value: str) -> bool:
+    return _BOT_ID_RE.fullmatch(value) is not None
+
+
 def _check_sid(value: Any, path: Path) -> str:
-    if not isinstance(value, str) or _SID_RE.fullmatch(value) is None:
+    if not isinstance(value, str) or not _is_serving_id(value):
         raise StoreError(f"store {path}: invalid native_sid")
     return value
 
@@ -328,7 +329,7 @@ class StoreBase:
         sid = row["native_sid"]
         if sid is None:
             return None
-        if not isinstance(sid, str) or _SID_RE.fullmatch(sid) is None:
+        if not isinstance(sid, str) or not _is_serving_id(sid):
             raise StoreError(f"corrupt database {self._path}: bad native_sid")
         return sid
 

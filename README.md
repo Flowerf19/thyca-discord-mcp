@@ -1,122 +1,106 @@
-# thyca-discord-mcp
+# thyca-discord-mcp (v0.2.0)
 
-Local MCP server that connects one Discord guild to a Thyca agent. Watched
-channel messages are classified by a decision model (`respond` / `observe`);
-when a reply is needed, Thyca owns the turn and sends through MCP tools.
+Local MCP server that connects one Discord guild to a Thyca bot via Thyca's
+encrypted Vault and Per-Bot MCP isolation (`bots/<bot_id>/mcp.json`).
 
-This is a Thyca integration, not a standalone chat bot.
+All secrets (`DISCORD_TOKEN`, `DECISION_API_KEY`) live in Thyca's encrypted
+Vault (`secrets.db`) and are injected into this process at spawn time via
+opaque `{{key:...}}` handles. Project `.env` files are **never** read at
+runtime.
 
-## Prerequisites
+## Quick start (Thyca Vault + Per-Bot MCP)
 
-1. Python 3.10+ and [uv](https://docs.astral.sh/uv/)
-2. A Discord application + bot token
-   ([portal](https://discord.com/developers/applications))
-3. Bot invited to your guild with **Administrator**
-4. Privileged intents enabled: **Message Content** and **Server Members**
-5. Discord Developer Mode on (Settings → Advanced), then copy:
-   - your user ID
-   - server (guild) ID
-   - default channel ID
-6. Thyca agent reachable on loopback (default `http://127.0.0.1:8765`)
-7. A decision API key (provider `typesafe`, model id like `jev-1.13.0`)
+1. **Install**
+   ```bash
+   cd /path/to/thyca-discord-mcp
+   uv sync
+   ```
 
-## Install
+2. **Add keys in Thyca Vault**
+   In Thyca WebUI (`Hồ sơ → <bot_id> → Chìa khóa`, or via `request_key`), store:
+   - `discord_token` with target `mcp:discord` (**required**)
+   - `decision_api_key` with target `mcp:discord` (**optional** — needed only for live auto-reply; omit for Tools + Outbox mode)
 
-```bash
-cd /path/to/thyca-discord-mcp
-uv sync
-```
+3. **Generate your per-bot `mcp.json` snippet**
+   ```bash
+   uv run tdp mcp --bot march7th \
+     --owner-uid <your-discord-uid> \
+     --guild-id <your-guild-id> \
+     --default-channel-id <your-channel-id>
+   ```
+   Paste the output into Thyca WebUI (`Hồ sơ → <bot_id> → MCP riêng`) or
+   `~/.thyca/bots/<bot_id>/mcp.json` (see [`mcp.example.json`](mcp.example.json)).
 
-Add `--extra dev` only if you also run tests or lint.
+> **Important:** Configure this server in **per-bot** `bots/<bot_id>/mcp.json`,
+> **not** global `config.json`. Thyca only resolves `{{key:...}}` handles for
+> per-bot MCP servers; if an unresolved `{{key:...}}` string reaches this
+> process, startup fails fast with a clear diagnostic.
 
-## Configure
+## Modes
 
-```bash
-uv run tdp config
-```
+- **Full Auto-Reply Mode** (`DISCORD_TOKEN` + `DECISION_API_KEY` set):
+  - Runs all 31 Discord MCP tools, realtime/poll outbox capture, `heartbeat`,
+    and the `auto-reply` / `auto-reply-recovery` worker loops against Thyca
+    (`THYCA_BASE_URL`, default `http://127.0.0.1:19502`, DM endpoints
+    `/api/bots/<bot_id>/dm` and `/api/bots/<bot_id>/dm/turn`).
+  - If Thyca's Vault is locked (`HTTP 423`), worker ticks defer/requeue safely
+    until unlocked.
+- **Tools + Outbox Mode** (`DISCORD_TOKEN` set, `DECISION_API_KEY` unset/empty):
+  - Starts cleanly with all 31 MCP tools, outbox capture (`on_message`), and
+    `heartbeat`; `auto-reply` and `auto-reply-recovery` stay disabled with a
+    stderr notice.
 
-Interactive setup writes project `.env` with mode `0600`. Re-running resets
-all values by default.
-
-Useful variants:
-
-```bash
-uv run tdp                # list commands
-uv run tdp help
-uv run tdp config --show  # current values (secrets masked)
-uv run tdp config --keep  # edit; Enter keeps the current value
-uv run tdp config --decision-model jev-1.14.0
-uv run tdp config --discord-token '…' --owner-uid 1 --guild-id 2 --default-channel-id 3
-```
-
-Required fields: `DISCORD_TOKEN`, `OWNER_UID`, `GUILD_ID`, `DEFAULT_CHANNEL_ID`.
-
-For live auto-reply you also need `DECISION_API_KEY` (and usually
-`DECISION_PROVIDER` / `DECISION_MODEL`; defaults are `typesafe` /
-`jev-1.13.0`).
-
-Optional knobs (`DB_PATH`, watch channels, Thyca URL, timeouts) are listed in
-[`.env.example`](.env.example).
-
-## Run
-
-Always use `PYTHONPATH=src` so the live `src/` tree is used (not editable
-copies under site-packages):
+## CLI & Configuration Reference
 
 ```bash
-PYTHONPATH=src uv run thyca-discord-mcp
+uv run tdp          # show CLI help
+uv run tdp mcp      # generate per-bot mcp.json + Vault key checklist (--json for raw JSON)
+uv run tdp check    # validate current environment variables without starting the server
 ```
 
-The process speaks MCP over **stdio**. Point your MCP client at the same
-command, for example:
+Non-secret configuration can be passed via CLI flags on `thyca-discord-mcp`
+(visible unmasked in Thyca WebUI) or environment variables:
 
-```json
-{
-  "mcpServers": {
-    "discord": {
-      "command": "uv",
-      "args": [
-        "run",
-        "--no-sync",
-        "--project",
-        "/absolute/path/to/thyca-discord-mcp",
-        "thyca-discord-mcp"
-      ],
-      "env": {
-        "PYTHONPATH": "/absolute/path/to/thyca-discord-mcp/src"
-      }
-    }
-  }
-}
-```
+| Setting / Flag | Default | Purpose |
+|---|---|---|
+| `TARGET_BOT_ID` / `--target-bot-id` | `march7th` | Target Thyca bot ID (also scopes default state dir) |
+| `OWNER_UID` / `--owner-uid` | *(required)* | Discord owner user ID |
+| `GUILD_ID` / `--guild-id` | *(required)* | Scoped Discord guild ID |
+| `DEFAULT_CHANNEL_ID` / `--default-channel-id` | *(required)* | Default Discord channel ID |
+| `WATCH_CHANNEL_IDS` / `--watch-channel-id` | `[DEFAULT_CHANNEL_ID]` | Additional channels captured into outbox |
+| `THYCA_BASE_URL` / `--thyca-base-url` | `http://127.0.0.1:19502` | Thyca loopback HTTP server URL |
+| `DECISION_BASE_URL` / `--decision-base-url` | `https://api.typesafe.ai` | Decision API base URL |
+| `DECISION_MODEL` / `--decision-model` | `jev-1.13.0` | Decision model ID |
+| `DATA_DIR` / `--data-dir` | `data/<TARGET_BOT_ID>` | Per-bot isolated directory for `state.db`, `audit.jsonl`, `.discord_mcp.lock` |
+| `DB_PATH` / `--db-path` | `<DATA_DIR>/state.db` | SQLite state store override |
+| `AUDIT_PATH` / `--audit-path` | `<DATA_DIR>/audit.jsonl` | Append-only audit log override |
 
-Only one instance may run: startup takes an exclusive lock beside `state.db`.
-A second start exits with code 2. Stop the running process before starting
-another.
+### Multi-bot isolation & single-instance lock
 
-State lives in `state.db` (plus `-wal` / `-shm`). Actions are appended to
-`audit.jsonl`. Do not point `DB_PATH` and the audit log at the same file.
+- Each bot defaults to its own isolated directory `data/<target_bot_id>/`,
+  holding `state.db`, `audit.jsonl`, and `.discord_mcp.lock` (`0600`). Multiple
+  bots can run concurrently without lock contention.
+- Starting a second process against the same `DB_PATH` exits with code `2`.
 
-First live start expects a seeded native session in `state.db` (the responder
-does not auto-create one). Keep Thyca up so the worker can adopt the target
-bot DM (`TARGET_BOT_ID`, default `march7th`) on later ticks.
+### Migrating from 0.1.0 (`.env`)
+
+`0.2.0` stops reading `.env` at runtime. If a legacy `.env` still contains
+plaintext `DISCORD_TOKEN` or `DECISION_API_KEY`, startup and `tdp` emit a
+non-secret warning on `stderr`. Move those keys into Thyca Vault (`secrets.db`),
+configure `bots/<bot_id>/mcp.json` via `tdp mcp`, and remove the old `.env`.
 
 ## What the agent can do
 
-31 MCP tools cover guild inspection, messages, outbox pull/ACK, correlated
-send / no-reply, background tasks, and admin actions (channels, members,
-roles, moderation). Full contracts: [`docs/TOOLS.md`](docs/TOOLS.md).
+31 MCP tools: guild inspection, messages, outbox, correlated send / no-reply,
+tasks, and admin (channels, members, roles, moderation).
 
-Conversation snapshot and memory rules: [`docs/CONTEXT.md`](docs/CONTEXT.md).
+- Tool contracts: [`docs/TOOLS.md`](docs/TOOLS.md)
+- Conversation context: [`docs/CONTEXT.md`](docs/CONTEXT.md)
 
 ## Safety
 
-- The bot has Administrator. Tools run without a confirm step; use
-  `audit.jsonl` to review what happened.
-- Keep `DISCORD_TOKEN` and `DECISION_API_KEY` only in local `.env` (gitignored).
-  Regenerate the Discord token if it leaks.
-- MCP callers are not authenticated. Scope is hard-limited to the configured
-  guild (and job correlation for auto-replies).
-- Delivery is best-effort: a crash between a Discord send / Thyca POST and its
-  state update can rarely duplicate or drop one reply. Jobs left `submitted`
-  become `failed` on restart; `queued` jobs resume.
+- Secrets are never read from `.env` and never passed as CLI arguments.
+- `audit.jsonl` redacts sensitive fields (`token`, `secret`, `password`,
+  `authorization`, `api_key`, `apikey`, `credential`).
+- Administrator bot: tools run without confirm. Check `audit.jsonl`.
+- Delivery is best-effort (rare duplicate/drop on crash mid-update).

@@ -272,13 +272,15 @@ def test_validate_usage_strict(usage):
 
 def test_validate_model_id_exact_pin():
     assert validate_model_id("jev-1.13.0") == "jev-1.13.0"
+    # Shape-ok but wrong pin, or unsafe shape:
     for bad in ("jev-9.9.9", "jev-latest", "", "  ", " jev-1.13.0", "jev-1.13.0\n", None, 42):
         with pytest.raises(DecisionDataError):
             validate_model_id(bad)
 
 
-def test_validate_model_id_with_expected_allows_other_jev():
+def test_validate_model_id_with_expected_allows_other_ids():
     assert validate_model_id("jev-1.14.0", expected="jev-1.14.0") == "jev-1.14.0"
+    assert validate_model_id("drex-latest", expected="drex-latest") == "drex-latest"
     with pytest.raises(DecisionDataError, match="expected model"):
         validate_model_id("jev-1.13.0", expected="jev-1.14.0")
 

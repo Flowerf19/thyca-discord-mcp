@@ -49,7 +49,7 @@ OWNER_UID = 222
 OTHER_UID = 999
 GUILD_ID = 333
 CHANNEL_ID = 444
-FAKE_SID = "2026-01-02T03-04-05_ab12"
+FAKE_SID = "march7th"
 FAKE_DAY = "2026-01-02"
 
 
@@ -607,18 +607,16 @@ async def test_auto_loops_start_by_default_after_ready(settings, monkeypatch):
     assert bot.is_closed()
 
 
-async def test_lifespan_creates_store_on_open(settings, monkeypatch):
-    # No store file yet: the lifespan opens (creating 0600), seeds nothing.
+async def test_lifespan_creates_store_on_open_without_seed(settings, monkeypatch):
+    # No store file yet: lifespan opens (creating 0600); Thyca adopts later.
     assert not settings.db_path.exists()
     bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: make_text_channel(CHANNEL_ID)}))
     monkeypatch.setattr("server.core.build_bot", lambda s: bot)
     mcp = create_server(settings)
-    with pytest.raises(ValueError, match="native session not seeded"):
-        async with mcp.settings.lifespan(mcp):
-            pass  # pragma: no cover - responder init must raise first
-    assert settings.db_path.exists()
-    assert bot.events == ["close"]
-    assert bot.listeners.get("on_message") is None
+    async with mcp.settings.lifespan(mcp) as ctx:
+        assert bot.is_ready()
+        assert settings.db_path.exists()
+        assert ctx["responder"].native_sid is None
     assert bot.is_closed()
 
 
@@ -626,7 +624,7 @@ async def test_store_bad_sid_fails_before_capture(settings, monkeypatch):
     _init_store(settings)
     with Store.open(settings.db_path) as store:
         # autocommit connection: the UPDATE lands immediately, no COMMIT.
-        store._conn.execute("UPDATE state SET native_sid='not-a-sid' WHERE id=1;")
+        store._conn.execute("UPDATE state SET native_sid='NOT VALID' WHERE id=1;")
     bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: make_text_channel(CHANNEL_ID)}))
     monkeypatch.setattr("server.core.build_bot", lambda s: bot)
     mcp = create_server(settings)
@@ -1527,20 +1525,19 @@ def test_settings_fixture_disables_dotenv_source(tmp_path, monkeypatch):
     monkeypatch.setattr(pathlib.Path, "is_file", spy_is_file)
     monkeypatch.setattr(DotEnvSettingsSource, "_read_env_file", no_real_reads)
     _make_settings(tmp_path)
-    assert selected == [None]  # dotenv source disabled
-    assert env_stats == []  # never even stats a dotenv path
-    assert file_reads == []  # zero real file reads
+    assert selected == [None]
+    assert env_stats == []
+    assert file_reads == []
 
-    # Control: the same kwargs WITHOUT _env_file select the project .env and
-    # stat its path (any actual read stays blocked by the guard above).
     selected.clear()
     env_stats.clear()
     file_reads.clear()
     legacy_kwargs = _settings_kwargs(tmp_path)
     legacy_kwargs.pop("_env_file")
     Settings(**legacy_kwargs)
-    assert len(selected) == 1 and selected[0] is not None
-    assert env_stats != []
+    assert selected == [None]
+    assert env_stats == []
+    assert file_reads == []
 
 
 def test_settings_fixture_pins_env_sensitive_defaults(tmp_path, monkeypatch):

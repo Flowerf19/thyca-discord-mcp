@@ -24,7 +24,6 @@ from .transport import (
     sync_http_request,
 )
 from .validation import (
-    _SID_RE,
     _map_http_status,
     _normalize_base_url,
     _parse_json_dict,
@@ -67,17 +66,23 @@ class ThycaClient:
     def request_timeout_seconds(self) -> float:
         return self._timeout
 
-    def _session_url(self, native_sid: str) -> str:
-        quoted = urllib.parse.quote(native_sid, safe="")
-        return f"{self._base_url}/api/sessions/{quoted}"
-
-    def _turn_url(self, native_sid: str) -> str:
-        quoted = urllib.parse.quote(native_sid, safe="")
-        return f"{self._base_url}/api/sessions/{quoted}/turn"
-
     def _bot_dm_url(self, bot_id: str) -> str:
         quoted = urllib.parse.quote(bot_id, safe="")
         return f"{self._base_url}/api/bots/{quoted}/dm"
+
+    def _session_url(self, native_sid: str) -> str:
+        return self._bot_dm_url(native_sid)
+
+    def _turn_url(self, native_sid: str) -> str:
+        return f"{self._bot_dm_url(native_sid)}/turn"
+
+    @staticmethod
+    def _serving_id_from_payload(payload: dict, *, fallback: str | None = None) -> str | None:
+        """Resolve DM conversation id from ``bot_id``."""
+        bot = payload.get("bot_id")
+        if isinstance(bot, str) and bot:
+            return bot
+        return fallback
 
     def _sync_http(self, method: str, url: str, body: bytes | None) -> tuple[int, bytes]:
         return sync_http_request(method, url, body, request_timeout_seconds=self._timeout)
@@ -124,19 +129,17 @@ class ThycaClient:
     async def get_session_snapshot(
         self, native_sid: str, *, expected_title: str | None = None
     ) -> dict:
-        """Prove pre-turn index and running flag from the target session.
-
-        Uses ``GET /api/sessions/<sid>`` only. The global
-        ``/api/traces?limit=200`` window can miss an old SID when other
-        sessions are active, so it is never used here.
-        """
+        """Prove pre-turn index and running flag from ``GET /api/bots/<bot_id>/dm``."""
         _validate_sid(native_sid)
         _validate_expected_title(expected_title)
         status, body = await self._request("GET", self._session_url(native_sid), None)
         _map_http_status(status)
         payload = _parse_json_dict(body)
-        sid_ret = payload.get("id")
+        sid_ret = self._serving_id_from_payload(payload)
         title_ret = payload.get("title")
+        if not isinstance(title_ret, str):
+            # Current bot-DM detail has no title; bot_id is the stable label.
+            title_ret = payload.get("bot_id") if isinstance(payload.get("bot_id"), str) else None
         running_ret = payload.get("running")
         messages_ret = payload.get("messages")
         if not isinstance(sid_ret, str) or not sid_ret:
@@ -166,38 +169,25 @@ class ThycaClient:
         }
 
     async def get_bot_dm(self, bot_id: str) -> dict:
-        """Resolve the bot's fixed DM session; return adoption metadata only.
-
-        Uses ``GET /api/bots/<bot_id>/dm`` (deterministic find-or-create
-        on the native side). The payload is validated strictly: ``id`` a
-        strict native SID, ``dm`` exactly ``bot_id``, ``bots`` exactly
-        ``[bot_id]``, ``running`` a bool, and ``messages`` a valid role
-        list. Returns ``native_sid``, ``running``, ``message_count``,
-        and a fixed ``proof`` marker. Titles, raw messages, and bodies
-        are dropped locally. HTTP statuses map exactly like the turn POST
-        (404 for an unknown/paused bot, never a raw body).
-        """
+        """Resolve the bot's fixed DM conversation; return adoption metadata only."""
         _validate_bot(bot_id)
         assert isinstance(bot_id, str)
         status, body = await self._request("GET", self._bot_dm_url(bot_id), None)
         _map_http_status(status)
         payload = _parse_json_dict(body)
-        sid_ret = payload.get("id")
-        dm_ret = payload.get("dm")
         bots_ret = payload.get("bots")
         running_ret = payload.get("running")
         messages_ret = payload.get("messages")
-        if not isinstance(sid_ret, str) or _SID_RE.fullmatch(sid_ret) is None:
+        kind_ret = payload.get("kind")
+        if payload.get("bot_id") != bot_id or bots_ret != [bot_id]:
             raise ThycaProtocolError(reason="malformed")
-        if dm_ret != bot_id:
-            raise ThycaProtocolError(reason="malformed")
-        if bots_ret != [bot_id]:
+        if kind_ret is not None and kind_ret != "dm":
             raise ThycaProtocolError(reason="malformed")
         if running_ret is not True and running_ret is not False:
             raise ThycaProtocolError(reason="malformed")
         messages = _validate_message_roles(messages_ret)
         return {
-            "native_sid": sid_ret,
+            "native_sid": bot_id,
             "running": running_ret,
             "message_count": len(messages),
             "proof": "bot_dm",
@@ -232,7 +222,7 @@ class ThycaClient:
         _map_http_status(status)
         payload = _parse_json_dict(raw)
         if payload.get("cancelled") is True:
-            if "id" in payload:
+            if "id" in payload or "bot_id" in payload:
                 raise ThycaProtocolError(reason="malformed")
             return {
                 "completed": False,
@@ -247,7 +237,7 @@ class ThycaClient:
                 "stored_text_len": None,
                 "proof": "cancelled",
             }
-        sid_ret = payload.get("id")
+        sid_ret = self._serving_id_from_payload(payload)
         running_ret = payload.get("running")
         messages_ret = payload.get("messages")
         # "reply" is opaque native output: never trusted, never returned.

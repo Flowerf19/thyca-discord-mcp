@@ -116,7 +116,9 @@ def test_representative_constants_exact():
     assert sql.TXN_COMMIT == "COMMIT;"
     assert sql.TXN_ROLLBACK == "ROLLBACK;"
     assert sql.JOB_GET == "SELECT * FROM jobs WHERE channel_id=? AND message_id=?;"
-    assert sql.DECISION_GET == "SELECT * FROM decision_decisions WHERE channel_id=? AND message_id=?;"
+    assert sql.DECISION_GET == (
+        "SELECT * FROM decision_decisions WHERE channel_id=? AND message_id=?;"
+    )
     assert sql.OUTBOX_INSERT == (
         "INSERT OR IGNORE INTO outbox "
         "(seq, type, channel_id, message_id, author_uid, author_name, "

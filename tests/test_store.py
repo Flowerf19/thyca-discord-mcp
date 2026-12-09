@@ -499,8 +499,8 @@ def test_append_read_mixed_legacy_and_v5_entries(tmp_path):
 
 # -- Phase 2b+3 (sub-step 1): schema v2 migration, jobs, Jev, sessions --
 
-SID_A = "2026-10-27T10-00-00_ab12"
-SID_B = "2026-10-27T11-00-00_cd34"
+SID_A = "march7th"
+SID_B = "scout"
 DAY_A = "2026-10-27"
 
 
@@ -773,6 +773,12 @@ def test_adoption_single_transaction(tmp_path):
         }
         assert days == {DAY_A: SID_B}
         assert store.get_native_sid() == SID_B
+        with pytest.raises(StoreError, match="invalid native_sid"):
+            store.adopt_session(
+                expected_current=SID_B,
+                new_sid="2026-10-27T10-00-00_ab12",
+                day=DAY_A,
+            )
 
 
 def test_jev_pending_resolve_conditional(tmp_path):

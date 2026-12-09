@@ -27,7 +27,7 @@ import copy
 import pytest
 
 from conversation import project_conversation_state
-from decision import DECISION_MODEL, DecisionResult, DecisionError
+from decision import DECISION_MODEL, DecisionError, DecisionResult
 from participation import (
     ParticipationError,
     ParticipationLedger,

@@ -1,29 +1,24 @@
-"""User-facing CLI: ``tdp``, ``tdp help``, ``tdp config``."""
+"""User-facing CLI: ``tdp``, ``tdp help``, ``tdp mcp``, ``tdp check``."""
 
 from __future__ import annotations
 
 import sys
 
 _USAGE = """\
-tdp — Thyca Discord MCP
+tdp — Thyca Discord MCP (Vault-managed)
 
 Usage:
   tdp             Show this help
   tdp help        Show this help
-  tdp config      Configure Discord + decision model (saves to .env)
-                  Re-run defaults to reset all values and re-enter
-  tdp config --keep
-                  Edit existing values (Enter keeps current)
-  tdp config --show
-                  Show current values only (secrets masked)
-  tdp config --decision-model jev-1.14.0
-                  Change decision model id (format jev-MAJOR.MINOR.PATCH)
+  tdp mcp         Generate per-bot bots/<bot_id>/mcp.json snippet using
+                  Thyca Vault {{key:...}} handles (never writes secrets)
+  tdp check       Validate environment variables & CLI overrides
 
 Examples:
-  tdp config
-  tdp config --keep
-  tdp config --discord-token '…' --owner-uid 1 --guild-id 2 --default-channel-id 3
-  tdp config --decision-model jev-1.14.0 --decision-api-key '…'
+  tdp mcp --bot march7th --owner-uid 1 --guild-id 2 --default-channel-id 3
+  tdp mcp --bot march7th --owner-uid 1 --guild-id 2 --default-channel-id 3 --json
+  tdp mcp --bot scout --no-auto-reply --owner-uid 1 --guild-id 2 --default-channel-id 3
+  tdp check
 """
 
 
@@ -41,13 +36,22 @@ def main(argv: list[str] | None = None) -> None:
     command = args[0]
     rest = args[1:]
 
-    if command == "config":
-        from configure import run_config
+    if command == "mcp":
+        from configure import run_mcp
 
-        run_config(rest)
+        run_mcp(rest)
         return
 
-    print(f"tdp: unknown command {command!r}", file=sys.stderr)
+    if command == "check":
+        from configure import run_check
+
+        run_check(rest)
+        return
+
+    print(
+        f"tdp: unknown command {command!r} (available commands: mcp, check, help)",
+        file=sys.stderr,
+    )
     print(file=sys.stderr)
     _print_help()
     raise SystemExit(2)

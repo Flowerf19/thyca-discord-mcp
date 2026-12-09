@@ -15,8 +15,13 @@ from typing import Any
 DECISION_MODEL = "jev-1.13.0"
 DECISION_BASE_URL = "https://api.typesafe.ai"
 DECISION_TIMEOUT = 10.0
-# Provider model-id grammar (jev-MAJOR.MINOR.PATCH).
-DECISION_MODEL_ID_RE = re.compile(r"jev-[0-9]+\.[0-9]+\.[0-9]+")
+# Configured model id (provider-agnostic; what the user sets in .env).
+DECISION_MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# Untrusted response ``model`` retained in error metadata only when it
+# matches a known provider shape (never arbitrary/canary text).
+DECISION_SAFE_RESPONSE_MODEL_RE = re.compile(
+    r"(?:jev-[0-9]+\.[0-9]+\.[0-9]+|drex-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)"
+)
 
 QUESTION_IDS = (
     "addressee",

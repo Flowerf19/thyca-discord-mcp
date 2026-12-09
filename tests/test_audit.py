@@ -28,11 +28,19 @@ def test_append_audit_redacts_secrets(tmp_path):
         session_id="s",
         actor="mcp",
         tool="login",
-        args={"token": "abc123", "nested": {"password": "x"}, "ok_field": "keep"},
+        args={
+            "token": "abc123",
+            "api_key": "k1",
+            "credential": "c1",
+            "nested": {"password": "x"},
+            "ok_field": "keep",
+        },
         ok=False,
         error="LoginFailure",
     )
     assert record["args"]["token"] == "***"
+    assert record["args"]["api_key"] == "***"
+    assert record["args"]["credential"] == "***"
     assert record["args"]["nested"]["password"] == "***"
     assert record["args"]["ok_field"] == "keep"
     assert record["error"] == "LoginFailure"

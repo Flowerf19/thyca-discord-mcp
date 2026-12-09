@@ -1,4 +1,4 @@
-"""Offline tests for the thin native Thyca client (no real 8765)."""
+"""Offline tests for the thin native Thyca client (no real 19502)."""
 
 from __future__ import annotations
 
@@ -23,15 +23,16 @@ from thyca import (
     ThycaPreconditionError,
     ThycaProtocolError,
     ThycaSubmissionUncertainError,
+    ThycaVaultLockedError,
     _declared_body_len,
     _NetworkMarker,
     _read_bounded,
     _TimeoutMarker,
 )
 
-VALID_SID = "2026-10-05T12-34-56_ab12"
-OTHER_SID = "2026-10-04T01-02-03_cd34"
-BASE = "http://127.0.0.1:8765"
+VALID_SID = "march7th"
+OTHER_SID = "scout"
+BASE = "http://127.0.0.1:19502"
 
 CANARY_KEY = "INKCANARYKEY_9f3c"
 CANARY_CONTENT = "INKCANARYCONTENT_7a1e"
@@ -74,7 +75,9 @@ def _msg(
 
 def _session_detail(sid: str, title: str, running: bool, messages: list[dict]) -> dict:
     return {
-        "id": sid,
+        "bot_id": sid,
+        "bots": [sid],
+        "kind": "dm",
         "title": title,
         "model": "owner-default",
         "messages": messages,
@@ -117,17 +120,17 @@ def _assert_no_canary(obj: object, exc_text: str = "") -> None:
 
 async def test_base_url_rejects_non_loopback_unsafe_shapes() -> None:
     bad = [
-        "https://127.0.0.1:8765",
-        "http://example.com:8765",
-        "http://192.168.1.2:8765",
-        "http://user:pass@127.0.0.1:8765",
-        "http://127.0.0.1:8765?x=1",
-        "http://127.0.0.1:8765#frag",
-        "http://127.0.0.1:8765/base",
-        "ftp://127.0.0.1:8765",
+        "https://127.0.0.1:19502",
+        "http://example.com:19502",
+        "http://192.168.1.2:19502",
+        "http://user:pass@127.0.0.1:19502",
+        "http://127.0.0.1:19502?x=1",
+        "http://127.0.0.1:19502#frag",
+        "http://127.0.0.1:19502/base",
+        "ftp://127.0.0.1:19502",
         "",
         "not-a-url",
-        "http://0.0.0.0:8765",
+        "http://0.0.0.0:19502",
     ]
     for url in bad:
         with pytest.raises(ThycaPreconditionError):
@@ -136,10 +139,10 @@ async def test_base_url_rejects_non_loopback_unsafe_shapes() -> None:
 
 async def test_base_url_accepts_loopback_hosts() -> None:
     for url in (
-        "http://127.0.0.1:8765",
-        "http://127.0.0.1:8765/",
-        "http://localhost:8765",
-        "http://[::1]:8765",
+        "http://127.0.0.1:19502",
+        "http://127.0.0.1:19502/",
+        "http://localhost:19502",
+        "http://[::1]:19502",
         "http://127.0.0.2:9999",
     ):
         client = ThycaClient(url)
@@ -154,12 +157,14 @@ async def test_sid_validation_fails_before_http() -> None:
     client = ThycaClient(BASE, transport=transport)
     bad_sids = [
         "",
-        "not-a-sid",
+        "NOT VALID",
+        "under_score",
+        "2026-10-05T12-34-56_ab12",
         "2026-10-05T12-34-56_AB12",
         "2026-10-05 12-34-56_ab12",
         "../etc/passwd",
-        "2026-10-05T12-34-56_ab12/turn",
-        "123e4567-e89b-12d3-a456-426614174000",
+        "march7th/turn",
+        "HasCaps",
     ]
     for sid in bad_sids:
         with pytest.raises(ThycaPreconditionError):
@@ -185,7 +190,7 @@ async def test_exact_post_body_omits_model_effort_by_default() -> None:
     client = ThycaClient(BASE, transport=transport)
     result = await client.submit_turn(VALID_SID, "  hello  ")
     assert seen["body"] == {"text": "hello"}
-    assert seen["url"] == f"{BASE}/api/sessions/{VALID_SID}/turn"
+    assert seen["url"] == f"{BASE}/api/bots/{VALID_SID}/dm/turn"
     assert result["completed"] is True
     assert result["stored_text_match"] is True
     assert result["turn_index"] == 0
@@ -245,7 +250,7 @@ async def test_no_create_or_sid_override_urls() -> None:
 
     async def _handler(method: str, url: str, body: bytes | None):  # noqa: ANN001, ANN202
         urls.append(f"{method} {url}")
-        if method == "GET" and url.endswith(f"/api/sessions/{VALID_SID}"):
+        if method == "GET" and url.endswith(f"/api/bots/{VALID_SID}/dm"):
             return 200, _json_bytes(_session_detail(VALID_SID, "t", False, []))
         if method == "POST":
             detail = _session_detail(
@@ -259,11 +264,11 @@ async def test_no_create_or_sid_override_urls() -> None:
     await client.get_session_snapshot(VALID_SID)
     await client.submit_turn(VALID_SID, "hi")
     assert urls == [
-        f"GET {BASE}/api/sessions/{VALID_SID}",
-        f"POST {BASE}/api/sessions/{VALID_SID}/turn",
+        f"GET {BASE}/api/bots/{VALID_SID}/dm",
+        f"POST {BASE}/api/bots/{VALID_SID}/dm/turn",
     ]
     for entry in urls:
-        assert "/api/sessions HTTP" not in entry
+        assert "/api/sessions" not in entry
         assert entry.count(VALID_SID) == 1
 
 
@@ -383,8 +388,9 @@ async def test_snapshot_uses_target_session_not_window_miss() -> None:
 
     async def _handler(method: str, url: str, body: bytes | None):  # noqa: ANN001, ANN202
         assert method == "GET"
-        assert url == f"{BASE}/api/sessions/{VALID_SID}"
+        assert url == f"{BASE}/api/bots/{VALID_SID}/dm"
         assert "/api/traces" not in url
+        assert "/api/sessions" not in url
         return 200, _json_bytes(_session_detail(VALID_SID, "discord-main", True, messages))
 
     client = ThycaClient(BASE, transport=FakeTransport(_handler))
@@ -425,7 +431,7 @@ async def test_canary_never_in_any_metadata() -> None:
     user_text = f"hello {CANARY_CONTENT} [{JOB}]"
 
     async def _handler(method: str, url: str, body: bytes | None):  # noqa: ANN001, ANN202
-        if url.endswith(f"/api/sessions/{VALID_SID}") and method == "GET":
+        if url.endswith(f"/api/bots/{VALID_SID}/dm") and method == "GET":
             detail = _session_detail(
                 VALID_SID,
                 CANARY_TITLE,
@@ -477,7 +483,7 @@ class _RedirectHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         type(self).hits.append(self.path)
-        if self.path == "/api/sessions/" + VALID_SID:
+        if self.path == f"/api/bots/{VALID_SID}/dm":
             self.send_response(302)
             self.send_header("Location", "http://example.com/evil")
             self.send_header("Content-Length", "0")
@@ -543,7 +549,7 @@ async def test_default_transport_blocks_redirect_to_external() -> None:
         with pytest.raises(ThycaProtocolError) as excinfo:
             await client.get_session_snapshot(VALID_SID)
         assert excinfo.value.reason == "redirect"
-        assert _RedirectHandler.hits == [f"/api/sessions/{VALID_SID}"]
+        assert _RedirectHandler.hits == [f"/api/bots/{VALID_SID}/dm"]
     finally:
         _stop(server)
 
@@ -1028,11 +1034,12 @@ async def test_http_error_body_never_read_known_status_preserved(monkeypatch) ->
         400: (ThycaPreconditionError, "http_400"),
         404: (ThycaPreconditionError, "http_404"),
         409: (ThycaBusyError, "http_409"),
+        423: (ThycaVaultLockedError, "http_423"),
         503: (ThycaProtocolError, "http_5xx"),
     }
     for code, (exc_cls, reason) in expectations.items():
         body = _SpyErrorBody(f"err {CANARY_ERROR} ".encode())
-        http_error = _SpyHTTPError(f"{BASE}/api/sessions/{VALID_SID}/turn", code, "err", {}, body)
+        http_error = _SpyHTTPError(f"{BASE}/api/bots/{VALID_SID}/dm/turn", code, "err", {}, body)
         opener = _install_error_opener(monkeypatch, http_error)
         client = ThycaClient(BASE)
         with pytest.raises(exc_cls) as excinfo:
@@ -1054,7 +1061,7 @@ async def test_http_error_body_never_read_known_status_preserved(monkeypatch) ->
 async def test_http_error_huge_body_never_read_409_stays_busy(monkeypatch) -> None:
     huge = (f"err {CANARY_ERROR} " * (1024 * 64)).encode()  # 1024 * many
     body = _SpyErrorBody(huge)
-    http_error = _SpyHTTPError(f"{BASE}/api/sessions/{VALID_SID}/turn", 409, "busy", {}, body)
+    http_error = _SpyHTTPError(f"{BASE}/api/bots/{VALID_SID}/dm/turn", 409, "busy", {}, body)
     _install_error_opener(monkeypatch, http_error)
     client = ThycaClient(BASE)
     with pytest.raises(ThycaBusyError) as excinfo:
@@ -1071,7 +1078,7 @@ async def test_http_error_close_failure_keeps_status_no_leak(monkeypatch) -> Non
     for code, exc_cls in ((409, ThycaBusyError), (400, ThycaPreconditionError)):
         body = _SpyErrorBody(close_exc=RuntimeError(f"fp close boom {CANARY_ERROR}"))
         http_error = _SpyHTTPError(
-            f"{BASE}/api/sessions/{VALID_SID}/turn",
+            f"{BASE}/api/bots/{VALID_SID}/dm/turn",
             code,
             "err",
             {},
@@ -1137,6 +1144,7 @@ async def test_default_transport_native_error_statuses_real_server() -> None:
         (400, ThycaPreconditionError, "http_400"),
         (404, ThycaPreconditionError, "http_404"),
         (409, ThycaBusyError, "http_409"),
+        (423, ThycaVaultLockedError, "http_423"),
         (503, ThycaProtocolError, "http_5xx"),
     )
     for code, exc_cls, reason in expectations:
@@ -1285,11 +1293,11 @@ async def test_default_transport_fulfilled_length_invalid_json_is_protocol() -> 
 # ---- get_bot_dm (target-bot DM resolve, DM-only routing) ----
 
 
-def _dm_detail(bot_id: str = "march7th", sid: str = VALID_SID) -> dict:
+def _dm_detail(bot_id: str = "march7th") -> dict:
     return {
-        "id": sid,
-        "dm": bot_id,
+        "bot_id": bot_id,
         "bots": [bot_id],
+        "kind": "dm",
         "running": False,
         "messages": [_msg("user", "hello")],
     }
@@ -1305,12 +1313,29 @@ async def test_get_bot_dm_resolves_fixed_dm_metadata_only() -> None:
     client = ThycaClient(BASE, transport=FakeTransport(_handler))
     dm = await client.get_bot_dm("march7th")
     assert dm == {
-        "native_sid": VALID_SID,
+        "native_sid": "march7th",
         "running": False,
         "message_count": 1,
         "proof": "bot_dm",
     }
     _assert_no_canary(dm)
+
+
+async def test_get_bot_dm_rejects_legacy_id_dm_shape() -> None:
+    async def _handler(method: str, url: str, body: bytes | None):  # noqa: ANN001, ANN202
+        return 200, _json_bytes(
+            {
+                "id": "2026-10-05T12-34-56_ab12",
+                "dm": "march7th",
+                "bots": ["march7th"],
+                "running": False,
+                "messages": [_msg("user", "hello")],
+            }
+        )
+
+    client = ThycaClient(BASE, transport=FakeTransport(_handler))
+    with pytest.raises(ThycaProtocolError, match="malformed"):
+        await client.get_bot_dm("march7th")
 
 
 async def test_get_bot_dm_unknown_bot_404_is_precondition() -> None:
@@ -1326,8 +1351,9 @@ async def test_get_bot_dm_unknown_bot_404_is_precondition() -> None:
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda p: p.update({"id": "not-a-sid"}),
-        lambda p: p.update({"dm": "other-bot"}),
+        lambda p: p.update({"bot_id": "other-bot"}),
+        lambda p: p.pop("bot_id", None),
+        lambda p: p.update({"kind": "group"}),
         lambda p: p.update({"bots": ["march7th", "other-bot"]}),
         lambda p: p.update({"bots": []}),
         lambda p: p.update({"running": "yes"}),
@@ -1365,7 +1391,7 @@ async def test_submit_turn_body_has_no_bot_field() -> None:
 
     async def _handler(method: str, url: str, body: bytes | None):  # noqa: ANN001, ANN202
         assert method == "POST"
-        assert url == f"{BASE}/api/sessions/{VALID_SID}/turn"
+        assert url == f"{BASE}/api/bots/{VALID_SID}/dm/turn"
         assert body is not None
         assert json.loads(body.decode("utf-8")) == {"text": "hello"}
         return 200, _json_bytes(_session_detail(VALID_SID, "t", False, [_msg("user", "hello")]))

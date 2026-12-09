@@ -8,7 +8,12 @@ from typing import Any
 
 from conversation import project_conversation_state
 
-from .types import DECISION_MODEL, DECISION_MODEL_ID_RE, DecisionDataError
+from .types import (
+    DECISION_MODEL,
+    DECISION_MODEL_ID_RE,
+    DECISION_SAFE_RESPONSE_MODEL_RE,
+    DecisionDataError,
+)
 
 # ---------------------------------------------------------------------------
 # Questions (assistant_uid perspective; routing set)
@@ -91,37 +96,35 @@ def _check_finite_prob(value: object, where: str) -> float:
 
 
 def _safe_model_or_none(value: object) -> str | None:
-    """Return the model id when it is a verified Jev version id, else None.
+    """Return the model id when safe to keep in error metadata, else None.
 
-    Only anchored ``jev-MAJOR.MINOR.PATCH`` ids are retained (the default
-    ``jev-1.13.0`` plus other resolved version ids such as ``jev-9.9.9``).
-    Every other raw value -- aliases, generic text, secret-shaped strings --
-    is omitted so untrusted payloads never reach error metadata. Expected
-    equality is enforced by :func:`validate_model_id`.
+    Untrusted provider bodies may carry secret-shaped text in ``model``.
+    Only known response shapes (``jev-X.Y.Z``, ``drex-…``) are retained.
+    Configured ids are validated separately by :func:`validate_model_id`.
     """
     if not isinstance(value, str) or value == "":
         return None
     if len(value) > 64:
         return None
-    if DECISION_MODEL_ID_RE.fullmatch(value) is None:
+    if DECISION_SAFE_RESPONSE_MODEL_RE.fullmatch(value) is None:
         return None
     return value
 
 
 def validate_model_id(value: object, *, expected: str | None = None) -> str:
-    """Validate a resolved model id against ``expected`` (default: pinned Jev).
+    """Validate a resolved model id against ``expected`` (default pin).
 
-    ``expected`` is the configured decision model. Callers that omit it keep
-    the historical pin (``DECISION_MODEL``). Shape must always be
-    ``jev-MAJOR.MINOR.PATCH``.
+    ``expected`` is the configured decision model (any safe config id).
+    The response value must equal ``expected`` exactly.
     """
-    safe = _safe_model_or_none(value)
-    if safe is None:
-        raise DecisionDataError("model must be a safe non-empty id")
     want = expected if expected is not None else DECISION_MODEL
-    if safe != want:
+    if not isinstance(want, str) or DECISION_MODEL_ID_RE.fullmatch(want) is None:
+        raise DecisionDataError("model must be a safe non-empty id")
+    if not isinstance(value, str) or value != want:
+        if not isinstance(value, str) or DECISION_MODEL_ID_RE.fullmatch(value) is None:
+            raise DecisionDataError("model must be a safe non-empty id")
         raise DecisionDataError("model mismatch: response is not the expected model")
-    return safe
+    return value
 
 
 def validate_answers(questions: Mapping[str, Any], answers: object) -> dict[str, Any]:

@@ -56,6 +56,7 @@ from thyca import (
     ThycaPreconditionError,
     ThycaPromptError,
     ThycaSubmissionUncertainError,
+    ThycaVaultLockedError,
     build_conversation_prompt,
 )
 from validate import sha256_hex as _sha256_hex  # noqa: F401 - re-exported via responder
@@ -438,7 +439,23 @@ class ResponderSubmitMixin:
         try:
             result = await self._client.submit_turn(self._native_sid, cleaned)
         except ThycaBusyError as exc:
-            return await self._handle_busy_race(channel_id, message_id, exc)
+            return await self._requeue_transient_submit(
+                channel_id,
+                message_id,
+                exc,
+                fail_kind="busy",
+                fail_status=409,
+                reason_prefix="busy",
+            )
+        except ThycaVaultLockedError as exc:
+            return await self._requeue_transient_submit(
+                channel_id,
+                message_id,
+                exc,
+                fail_kind="http_error",
+                fail_status=423,
+                reason_prefix="vault_locked",
+            )
         except ThycaSubmissionUncertainError as exc:
             # Timeout/disconnect: NOT a cancel; native may still run. The
             # outcome is ambiguous: fail (never blind retry). A durable
@@ -512,11 +529,16 @@ class ResponderSubmitMixin:
             raise ResponderError("bot skip conflict") from None
         return {"status": "skipped", "reason": "bot_filtered"}
 
-    async def _handle_busy_race(
-        self, channel_id: int, message_id: int, exc: ThycaBusyError
+    async def _requeue_transient_submit(
+        self,
+        channel_id: int,
+        message_id: int,
+        exc: ThycaClientError,
+        *,
+        fail_kind: str,
+        fail_status: int,
+        reason_prefix: str,
     ) -> dict[str, Any]:
-        # A durable source_deleted skip (e.g. via the MCP pre-send gate
-        # during the POST await) must never be requeued or failed.
         skipped = self._source_deleted_status(channel_id, message_id)
         if skipped is not None:
             return skipped
@@ -528,21 +550,19 @@ class ResponderSubmitMixin:
         if fresh is None:
             raise ResponderError("job missing after busy")
         if fresh.get("send_count", 0) > 0:
-            self._mark_failed(channel_id, message_id, kind="busy", http_status=409)
-            return {"status": "failed", "reason": "busy_with_sends"}
+            self._mark_failed(channel_id, message_id, kind=fail_kind, http_status=fail_status)
+            return {"status": "failed", "reason": f"{reason_prefix}_with_sends"}
         if fresh.get("stage") != "submitted":
-            self._mark_failed(channel_id, message_id, kind="busy", http_status=409)
-            return {"status": "failed", "reason": "busy_wrong_stage"}
+            self._mark_failed(channel_id, message_id, kind=fail_kind, http_status=fail_status)
+            return {"status": "failed", "reason": f"{reason_prefix}_wrong_stage"}
         try:
-            # Definitive 409 only, zero SDK activity -> queued with ref
-            # cleared; the NEXT attempt mints a fresh nonce.
             with self._open_store() as _store:
                 _store.requeue(channel_id, message_id)
         except StoreError as exc2:
             raise ResponderError(f"responder store unavailable: {exc2}") from None
         return {
             "status": "pending",
-            "reason": "busy_requeued",
+            "reason": f"{reason_prefix}_requeued",
             "error_kind": exc.kind,
             "error_status": exc.status_code,
         }

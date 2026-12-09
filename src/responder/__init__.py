@@ -16,6 +16,7 @@ from .core import (  # noqa: F401 - canonical re-exports
     CONTENT_MAX,
     PROMPT_MAX,
     READ_LIMIT,
+    DecisionKeyMissingError,
     Responder,
     ResponderError,
     ResponderSubmitMixin,
@@ -27,6 +28,9 @@ from .core import (  # noqa: F401 - canonical re-exports
 )
 from .input import (  # noqa: F401 - canonical re-exports
     ID_MAX,
+)
+from .input import (
+    DecisionKeyMissingError as _DecisionKeyMissingErrorInput,
 )
 from .input import (
     ResponderError as _ResponderErrorInput,
@@ -45,6 +49,7 @@ from .input import (
 )
 
 assert ResponderError is _ResponderErrorInput
+assert DecisionKeyMissingError is _DecisionKeyMissingErrorInput
 assert _is_strict_int is _is_strict_int_input
 assert _is_strict_positive_int is _is_strict_positive_int_input
 assert _validate_id_string is _validate_id_string_input

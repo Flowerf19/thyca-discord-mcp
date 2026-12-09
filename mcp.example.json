@@ -1,0 +1,27 @@
+{
+  "mcpServers": {
+    "discord": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--no-sync",
+        "--project",
+        "/absolute/path/to/thyca-discord-mcp",
+        "thyca-discord-mcp",
+        "--target-bot-id",
+        "march7th",
+        "--owner-uid",
+        "100000000000000001",
+        "--guild-id",
+        "200000000000000002",
+        "--default-channel-id",
+        "300000000000000003"
+      ],
+      "env": {
+        "PYTHONPATH": "/absolute/path/to/thyca-discord-mcp/src",
+        "DISCORD_TOKEN": "{{key:discord_token}}",
+        "DECISION_API_KEY": "{{key:decision_api_key}}"
+      }
+    }
+  }
+}

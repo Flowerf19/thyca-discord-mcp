@@ -7,7 +7,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-_REDACT_KEYS = ("token", "secret", "password", "authorization")
+_REDACT_KEYS = (
+    "token",
+    "secret",
+    "password",
+    "authorization",
+    "api_key",
+    "apikey",
+    "credential",
+)
 
 
 def _redact(value: Any) -> Any:

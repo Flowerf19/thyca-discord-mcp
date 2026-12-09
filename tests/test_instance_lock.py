@@ -121,7 +121,7 @@ def test_main_refuses_second_instance_without_starting_server(tmp_path, monkeypa
 
         monkeypatch.setattr(main_mod, "create_server", _must_not_run)
         with pytest.raises(SystemExit) as caught:
-            main_mod.main()
+            main_mod.main([])
         assert caught.value.code == 2
         err = capsys.readouterr().err
         assert "another instance holds" in err
@@ -134,14 +134,16 @@ def test_main_exits_3_on_broken_lock_path(tmp_path, monkeypatch, capsys):
     import main as main_mod
 
     _env_for_settings(monkeypatch, tmp_path)
-    monkeypatch.setenv("DB_PATH", str(tmp_path / "no-such-dir" / "state.db"))
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("DB_PATH", str(blocker / "state.db"))
 
     def _must_not_run(settings):
         raise AssertionError("server must not start on lock error")
 
     monkeypatch.setattr(main_mod, "create_server", _must_not_run)
     with pytest.raises(SystemExit) as caught:
-        main_mod.main()
+        main_mod.main([])
     assert caught.value.code == 3
     assert "service lock" in capsys.readouterr().err
 
@@ -157,8 +159,63 @@ def test_main_releases_lock_on_clean_shutdown(tmp_path, monkeypatch):
             assert transport == "stdio"
 
     monkeypatch.setattr(main_mod, "create_server", lambda settings: _Server())
-    main_mod.main()  # returns normally; finally releases
-    # Re-acquirable immediately afterwards (no lingering hold).
+    main_mod.main([])
     lock = acquire_service_lock(derive_lock_path(tmp_path / "state.db"))
     lock.release()
     assert isinstance(Path(str(lock.path)), Path)
+
+
+def test_main_cli_flags_auto_create_data_dir_and_warn_legacy_dotenv(tmp_path, monkeypatch, capsys):
+    import main as main_mod
+
+    monkeypatch.setenv("DISCORD_TOKEN", "fake-token")
+    monkeypatch.delenv("OWNER_UID", raising=False)
+    monkeypatch.delenv("GUILD_ID", raising=False)
+    monkeypatch.delenv("DEFAULT_CHANNEL_ID", raising=False)
+    monkeypatch.delenv("DB_PATH", raising=False)
+    monkeypatch.delenv("DATA_DIR", raising=False)
+
+    monkeypatch.setattr(main_mod, "detect_legacy_dotenv_secrets", lambda: ["DISCORD_TOKEN"])
+    captured_settings = {}
+
+    class _Server:
+        def run(self, transport):
+            assert transport == "stdio"
+
+    def _capture(settings):
+        captured_settings["s"] = settings
+        return _Server()
+
+    monkeypatch.setattr(main_mod, "create_server", _capture)
+    data_dir = tmp_path / "fresh-bot-data"
+    main_mod.main(
+        [
+            "--target-bot-id",
+            "scout",
+            "--owner-uid",
+            "11",
+            "--guild-id",
+            "22",
+            "--default-channel-id",
+            "33",
+            "--data-dir",
+            str(data_dir),
+        ]
+    )
+    assert data_dir.is_dir()
+    assert captured_settings["s"].target_bot_id == "scout"
+    assert captured_settings["s"].db_path == data_dir / "state.db"
+    assert "warning: .env is no longer read" in capsys.readouterr().err
+
+
+def test_main_version_and_refuses_secret_cli_flags(capsys):
+    import main as main_mod
+
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main(["--version"])
+    assert exc.value.code == 0
+    assert "0.2.0" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exc2:
+        main_mod.main(["--discord-token", "secret"])
+    assert exc2.value.code == 2

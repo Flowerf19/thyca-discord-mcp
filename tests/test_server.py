@@ -1532,20 +1532,19 @@ def test_settings_fixture_disables_dotenv_source(tmp_path, monkeypatch):
     monkeypatch.setattr(pathlib.Path, "is_file", spy_is_file)
     monkeypatch.setattr(DotEnvSettingsSource, "_read_env_file", no_real_reads)
     _make_settings(tmp_path)
-    assert selected == [None]  # dotenv source disabled
-    assert env_stats == []  # never even stats a dotenv path
-    assert file_reads == []  # zero real file reads
+    assert selected == [None]
+    assert env_stats == []
+    assert file_reads == []
 
-    # Control: the same kwargs WITHOUT _env_file select the project .env and
-    # stat its path (any actual read stays blocked by the guard above).
     selected.clear()
     env_stats.clear()
     file_reads.clear()
     legacy_kwargs = _settings_kwargs(tmp_path)
     legacy_kwargs.pop("_env_file")
     Settings(**legacy_kwargs)
-    assert len(selected) == 1 and selected[0] is not None
-    assert env_stats != []
+    assert selected == [None]
+    assert env_stats == []
+    assert file_reads == []
 
 
 def test_settings_fixture_pins_env_sensitive_defaults(tmp_path, monkeypatch):
@@ -1557,3 +1556,45 @@ def test_settings_fixture_pins_env_sensitive_defaults(tmp_path, monkeypatch):
     assert made.target_bot_id == "pinned-bot"
     assert made.responder_check_seconds == 1.0
     assert made.recovery_poll_seconds == 30.0
+
+
+async def test_tools_only_mode_when_decision_api_key_missing(tmp_path, monkeypatch, capsys):
+    settings = _make_settings(tmp_path, decision_api_key=None)
+    channel = make_text_channel(CHANNEL_ID)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    mcp = create_server(settings)
+    async with mcp.settings.lifespan(mcp) as ctx:
+        assert ctx["responder"] is None
+        names = {t.name for t in ctx["tasks"].list_tasks()}
+        assert names == {"heartbeat"}
+        assert ctx["tasks"].status("heartbeat").running is True
+
+        info = await call_json(mcp, "guild_info")
+        assert info["id"] == GUILD_ID
+
+        sent = await call_json(mcp, "send_message", {"content": "manual-tools-only"})
+        assert sent["channel_id"] == CHANNEL_ID
+
+        await bot.listeners["on_message"][0](
+            FakeMessage(801, FakeUser(OWNER_UID, "Owner"), "hello tools-only")
+        )
+        outbox = await call_json(mcp, "read_outbox")
+        assert [entry["message_id"] for entry in outbox["entries"]] == [801]
+        acked = await call_json(mcp, "ack_outbox", {"up_to_seq": 1})
+        assert acked == {"acked": 1}
+
+        for tool, args in (
+            (
+                "record_no_reply",
+                {"source_message_id": 801, "job_ref": "r1", "reason": "no_reply_needed"},
+            ),
+            ("read_context", {"source_message_id": 801, "job_ref": "r1"}),
+            (
+                "send_message",
+                {"content": "auto", "source_message_id": 801, "job_ref": "r1"},
+            ),
+        ):
+            with pytest.raises(ToolError, match="auto controller not running"):
+                await call_json(mcp, tool, args)
+    assert "tools + outbox mode" in capsys.readouterr().err

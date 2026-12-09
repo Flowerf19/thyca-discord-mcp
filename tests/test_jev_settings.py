@@ -1,6 +1,6 @@
 """Settings tests for decision-model routing configuration.
 
-Covers ``decision_provider``, ``decision_model``, ``decision_api_key``
+Covers ``decision_base_url``, ``decision_model``, ``decision_api_key``
 (lazy SecretStr), and ``conversation_max_messages`` (strict 1..20), plus
 the one-line lexical guard keeping ``db_path`` and ``audit_path`` distinct.
 """
@@ -9,13 +9,14 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from config import (
+    DEFAULT_DECISION_BASE_URL,
     DEFAULT_DECISION_MODEL,
-    DEFAULT_DECISION_PROVIDER,
     Settings,
+    normalize_decision_base_url,
 )
 
 _DECISION_ENV_VARS = (
-    "DECISION_PROVIDER",
+    "DECISION_BASE_URL",
     "DECISION_MODEL",
     "DECISION_API_KEY",
     "CONVERSATION_MAX_MESSAGES",
@@ -25,6 +26,7 @@ _DECISION_ENV_VARS = (
 def _clear_decision_env(monkeypatch):
     for name in _DECISION_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("DECISION_PROVIDER", raising=False)
 
 
 def _base_kwargs():
@@ -41,10 +43,33 @@ def test_decision_defaults(monkeypatch):
     _clear_decision_env(monkeypatch)
     settings = Settings(**_base_kwargs())
     assert settings.decision_api_key is None
-    assert settings.decision_provider == DEFAULT_DECISION_PROVIDER
+    assert settings.decision_base_url == DEFAULT_DECISION_BASE_URL
     assert settings.decision_model == DEFAULT_DECISION_MODEL
-    assert settings.decision_base_url == "https://api.typesafe.ai"
     assert settings.conversation_max_messages == 20
+
+
+def test_normalize_decision_base_url():
+    assert normalize_decision_base_url("https://console.nace.ai") == "https://console.nace.ai"
+    assert (
+        normalize_decision_base_url("https://console.nace.ai/v1/systemone")
+        == "https://console.nace.ai"
+    )
+    assert (
+        normalize_decision_base_url("https://api.typesafe.ai/") == "https://api.typesafe.ai"
+    )
+    # Exotic / custom path: keep the full user link.
+    assert (
+        normalize_decision_base_url("https://console.nace.ai/v1/other")
+        == "https://console.nace.ai/v1/other"
+    )
+    assert (
+        normalize_decision_base_url("https://vendor.example/custom/decision")
+        == "https://vendor.example/custom/decision"
+    )
+    with pytest.raises(ValueError, match="invalid decision API URL"):
+        normalize_decision_base_url("ftp://console.nace.ai")
+    with pytest.raises(ValueError, match="invalid decision API URL|non-empty"):
+        normalize_decision_base_url("not-a-url")
 
 
 def test_db_audit_collision_rejected(monkeypatch, tmp_path):
@@ -99,34 +124,36 @@ def test_decision_env_overrides(monkeypatch, tmp_path):
     monkeypatch.setenv("GUILD_ID", "2")
     monkeypatch.setenv("DEFAULT_CHANNEL_ID", "3")
     monkeypatch.setenv("DECISION_API_KEY", "env-key")
-    monkeypatch.setenv("DECISION_PROVIDER", "typesafe")
-    monkeypatch.setenv("DECISION_MODEL", "jev-1.13.0")
+    monkeypatch.setenv("DECISION_BASE_URL", "https://console.nace.ai/v1/systemone")
+    monkeypatch.setenv("DECISION_MODEL", "drex-latest")
     monkeypatch.setenv("CONVERSATION_MAX_MESSAGES", "12")
     settings = Settings()
     assert settings.decision_api_key.get_secret_value() == "env-key"
-    assert settings.decision_provider == "typesafe"
-    assert settings.decision_model == "jev-1.13.0"
+    assert settings.decision_base_url == "https://console.nace.ai"
+    assert settings.decision_model == "drex-latest"
     assert settings.conversation_max_messages == 12
 
 
-def test_invalid_decision_provider_rejected(monkeypatch):
+def test_invalid_decision_base_url_rejected(monkeypatch):
     _clear_decision_env(monkeypatch)
-    with pytest.raises(ValidationError, match="must be one of"):
-        Settings(**_base_kwargs(), decision_provider="openai")
+    with pytest.raises(ValidationError, match="invalid decision API URL|http"):
+        Settings(**_base_kwargs(), decision_base_url="not-a-url")
 
 
 def test_invalid_decision_model_rejected(monkeypatch):
     _clear_decision_env(monkeypatch)
-    with pytest.raises(ValidationError, match="decision model id"):
-        Settings(**_base_kwargs(), decision_model="gpt-x")
-    with pytest.raises(ValidationError, match="decision model id"):
-        Settings(**_base_kwargs(), decision_model="jev-latest")
+    with pytest.raises(ValidationError, match="safe decision model id"):
+        Settings(**_base_kwargs(), decision_model="bad model")
+    with pytest.raises(ValidationError, match="safe decision model id"):
+        Settings(**_base_kwargs(), decision_model="")
 
 
 def test_alternate_decision_model_accepted(monkeypatch):
     _clear_decision_env(monkeypatch)
     settings = Settings(**_base_kwargs(), decision_model="jev-1.14.0")
     assert settings.decision_model == "jev-1.14.0"
+    settings = Settings(**_base_kwargs(), decision_model="drex-latest")
+    assert settings.decision_model == "drex-latest"
 
 
 @pytest.mark.parametrize("good", [1, 20])

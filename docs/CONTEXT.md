@@ -218,9 +218,10 @@ declaration; a delete discovered after sends fails the job.
 | Setting | Default / constraint | Purpose |
 |---|---|---|
 | `CONVERSATION_MAX_MESSAGES` | `20`, strict integer `1..20` | Maximum total selected messages; mandatory parent and fit rules still apply. |
-| `TYPESAFE_API_KEY` | Required for the real adapter; lazy secret | SDK authentication, never included as a context field or logged. |
-| `DB_PATH` | `state.db` under the project root | The only state store (outbox, jobs, Jev decisions, sessions, cursors). Must differ from `AUDIT_PATH`. |
-| `TARGET_BOT_ID` | `march7th`; required, must match bot-id grammar | Bot whose fixed DM session receives auto-reply turns; resolved live every tick. |
+| `DECISION_API_KEY` | Optional secret (injected by Thyca Vault); omit for tools + outbox mode | Decision API authentication, never included as a context field, CLI flag, or logged. |
+| `DATA_DIR` / `DB_PATH` | `data/<TARGET_BOT_ID>` / `<DATA_DIR>/state.db` | Per-bot isolated state store (outbox, jobs, decisions, sessions, cursors). Must differ from `AUDIT_PATH`. |
+| `TARGET_BOT_ID` | `march7th`; required, must match bot-id grammar | Bot whose fixed DM session receives auto-reply turns; resolved live every tick via `/api/bots/<bot_id>/dm`. |
+| `THYCA_BASE_URL` | `http://127.0.0.1:19502`; loopback HTTP only | Thyca loopback endpoint; HTTP `423 Locked` defers/requeues safely without failing jobs. |
 
 Per-call Jev spend has no daily stop (removed by user order); per-day cost is
 reported in the ledger summary for observability only.
@@ -229,8 +230,8 @@ The 20-message default was assistant-selected under the user's
 delegation, not a number personally chosen by the user. Unknown billing
 (`pending`/`failed_unknown` anywhere in the table) GLOBALLY blocks all new
 paid calls (`decision_unknown_blocked`) until resolved — cached `decided` rows
-still return; there is no per-source allowlist. See [the example configuration](../.env.example) and
-[README.md](../README.md) for setup and startup restrictions.
+still return; there is no per-source allowlist. See [`mcp.example.json`](../mcp.example.json) and
+[`README.md`](../README.md) for Thyca Vault setup and startup behavior.
 
 ## Implementation and checks
 

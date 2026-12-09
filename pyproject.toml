@@ -1,7 +1,7 @@
 [project]
 name = "thyca-discord-mcp"
-version = "0.1.0"
-description = "MCP server around discord.py for single-agent Discord guild management with multi-task support"
+version = "0.2.0"
+description = "Thyca Vault-managed per-bot MCP server around discord.py for Discord guild management and auto-reply"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -35,7 +35,6 @@ packages = ["src/context", "src/decision", "src/participation", "src/responder",
 "src/config.py" = "config.py"
 "src/configure.py" = "configure.py"
 "src/conversation.py" = "conversation.py"
-"src/envfile.py" = "envfile.py"
 "src/identity.py" = "identity.py"
 "src/instance_lock.py" = "instance_lock.py"
 "src/main.py" = "main.py"

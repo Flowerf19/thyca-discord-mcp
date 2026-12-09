@@ -28,7 +28,7 @@ from audit import append_audit
 from bot import build_bot, get_scoped_guild, resolve_display_name
 from config import Settings
 from identity import ActorKind, classify_actor
-from responder import Responder
+from responder import DecisionKeyMissingError, Responder
 from server.admin_tools import register_admin_tools
 from server.correlated import register_correlated_tools
 from server_helpers import _resolve_text_channel
@@ -219,12 +219,15 @@ def create_server(settings: Settings) -> FastMCP:
             # auto-reset/delete) before any capture path runs.
             with Store.open(settings.db_path):
                 pass
-            # Always-on v5 worker: constructor opens the store, runs the
-            # restart sweep once, and loads the serving SID (no network, owner
-            # UID not required); missing/corrupt/unseeded state FAILS here,
-            # before any capture path runs. No auto-create, reset, native
-            # session creation, or prune.
-            responder = Responder(settings, bot)
+            try:
+                responder = Responder(settings, bot)
+            except DecisionKeyMissingError:
+                responder = None
+                print(
+                    "thyca-discord-mcp: DECISION_API_KEY not set; "
+                    "running in tools + outbox mode (auto-reply disabled)",
+                    file=sys.stderr,
+                )
             state["responder"] = responder
             print(
                 "thyca-discord-mcp: MCP caller is NOT authenticated; auto "
@@ -254,27 +257,24 @@ def create_server(settings: Settings) -> FastMCP:
                 raise RuntimeError(f"discord gateway failed before ready: {exc!r}") from exc
             await ready_task  # propagate ready-wait errors, if any
             registry.start("heartbeat")
-            # Native protected loops start ONLY after Discord is ready.
-            auto_tick, auto_error = _make_auto_reply_tick(responder)
-            auto_loop = registry.register(
-                AUTO_REPLY_TASK_NAME,
-                auto_tick,
-                seconds=settings.responder_check_seconds,
-                protected=True,
-            )
-            # Fail-closed wiring: the OSError-family retry set must NOT
-            # swallow tick failures (backoff + retry forever); every failure
-            # reaches the error handler and ends the task failed instead.
-            auto_loop.error(auto_error)
-            auto_loop.clear_exception_types()
-            registry.register(
-                AUTO_RECOVERY_TASK_NAME,
-                _make_poll_tick(settings.default_channel_id),
-                seconds=settings.recovery_poll_seconds,
-                protected=True,
-            )
-            registry.start(AUTO_REPLY_TASK_NAME)
-            registry.start(AUTO_RECOVERY_TASK_NAME)
+            if responder is not None:
+                auto_tick, auto_error = _make_auto_reply_tick(responder)
+                auto_loop = registry.register(
+                    AUTO_REPLY_TASK_NAME,
+                    auto_tick,
+                    seconds=settings.responder_check_seconds,
+                    protected=True,
+                )
+                auto_loop.error(auto_error)
+                auto_loop.clear_exception_types()
+                registry.register(
+                    AUTO_RECOVERY_TASK_NAME,
+                    _make_poll_tick(settings.default_channel_id),
+                    seconds=settings.recovery_poll_seconds,
+                    protected=True,
+                )
+                registry.start(AUTO_REPLY_TASK_NAME)
+                registry.start(AUTO_RECOVERY_TASK_NAME)
             yield {"bot": bot, "tasks": registry, "responder": responder}
         finally:
             # Ordered internal cleanup (ONLY here may force protected tasks; the

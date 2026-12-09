@@ -45,15 +45,15 @@ import pytest
 from config import Settings
 from context import ContextUnavailable, context_fingerprint
 from conversation import project_conversation_state
-from decision import DECISION_MODEL, DecisionResult, DecisionError, build_questions
+from decision import DECISION_MODEL, DecisionError, DecisionResult, build_questions
 from participation import ParticipationLedger
 from responder import Responder, ResponderError
 from source_messages import SourceDeleted
 from store import Store, append_entry
 from thyca import ThycaBusyError
 
-SID = "2026-01-02T03-04-05_ab12"
-SID2 = "2026-01-03T04-05-06_cd34"
+SID = "march7th"
+SID2 = "scout"
 DAY = "2026-01-02"
 GUILD = 111000000000000001
 CHANNEL = 222000000000000002

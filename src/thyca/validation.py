@@ -9,22 +9,21 @@ import urllib.parse
 from datetime import date as _date
 from typing import Any
 
-from .errors import ThycaBusyError, ThycaPreconditionError, ThycaProtocolError
+from .errors import (
+    ThycaBusyError,
+    ThycaPreconditionError,
+    ThycaProtocolError,
+    ThycaVaultLockedError,
+)
 
-# Authoritative SID grammar, composed from the installed native store
-# (thyca.sessions.store.SESSION_ID_PATTERN): date + 4 lowercase hex.
-SESSION_ID_PATTERN = r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}_[0-9a-f]{4}"
-_SID_RE = re.compile(rf"^{SESSION_ID_PATTERN}$")
+BOT_ID_PATTERN = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+_BOT_RE = re.compile(rf"^{BOT_ID_PATTERN}$")
 
-# Native turn text bound (thyca.app.turn_options.TEXT_MAX). Enforced locally
-# before any HTTP; never silently truncated.
 TEXT_MAX = 4000
 MODEL_MAX = 200
 EFFORT_MAX = 200
 JOB_REF_MAX = 200
 TITLE_EXPECTED_MAX = 1000
-#: Explicit-bot turn routing grammar (same as the serve bot routes).
-_BOT_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 # Exact native MCP tool names. Prefix/substring matches are rejected.
 SEND_TOOL_NAME = "discord__send_message"
@@ -83,8 +82,13 @@ def _normalize_base_url(base_url: str) -> str:
     return f"http://{host_part}:{port}"
 
 
+def is_bot_conversation_id(value: str) -> bool:
+    """True when ``value`` is a Thyca bot id (current DM conversation key)."""
+    return _BOT_RE.fullmatch(value) is not None
+
+
 def _validate_sid(native_sid: str) -> str:
-    if not isinstance(native_sid, str) or not _SID_RE.fullmatch(native_sid):
+    if not isinstance(native_sid, str) or not is_bot_conversation_id(native_sid):
         raise ThycaPreconditionError(field="native_sid", reason="local_validation")
     return native_sid
 
@@ -94,16 +98,12 @@ DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def validate_native_sid(value: Any) -> str | None:
-    """Return the native SID when it matches the strict grammar, else None.
-
-    Thyca-boundary value validator (rehomed from the deleted ``sessions``
-    module): callers raise their own domain error on None.
-    """
+    """Return the serving conversation id when it matches the Thyca bot-DM grammar."""
     if not isinstance(value, str):
         return None
-    if _SID_RE.fullmatch(value) is None:
-        return None
-    return value
+    if is_bot_conversation_id(value):
+        return value
+    return None
 
 
 def validate_day(value: Any) -> str | None:
@@ -220,6 +220,8 @@ def _map_http_status(status: int) -> None:
         return
     if status == 409:
         raise ThycaBusyError(status_code=status)
+    if status == 423:
+        raise ThycaVaultLockedError(status_code=status)
     if status in (400, 404):
         raise ThycaPreconditionError(status_code=status, reason=f"http_{status}")
     if status == 310 or 300 <= status < 400:
