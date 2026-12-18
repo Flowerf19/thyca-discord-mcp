@@ -23,10 +23,19 @@ from typing import Any, NoReturn
 
 import discord
 from mcp.server.fastmcp import FastMCP
+from pydantic import SecretStr, StrictBool
 
 from audit import append_audit
 from bot import build_bot, get_scoped_guild, resolve_display_name
-from config import Settings
+from config import (
+    DEFAULT_DECISION_BASE_URL,
+    DEFAULT_DECISION_MODEL,
+    Settings,
+    contains_unresolved_vault_handle,
+    is_loopback_url,
+    normalize_decision_base_url,
+)
+from decision.types import DECISION_MODEL_ID_RE
 from identity import ActorKind, classify_actor
 from responder import DecisionKeyMissingError, Responder
 from server.admin_tools import register_admin_tools
@@ -37,6 +46,15 @@ from store import Store
 from tasks import AUTO_RECOVERY_TASK_NAME, AUTO_REPLY_TASK_NAME, TaskRegistry, TickFn
 
 MIN_POLL_SECONDS = 30.0
+_REAL_RESPONDER = Responder
+_REAL_RESPONDER_INIT = Responder.__init__
+
+
+def _is_unpatched_real_responder() -> bool:
+    return (
+        Responder is _REAL_RESPONDER
+        and getattr(Responder, "__init__", None) is _REAL_RESPONDER_INIT
+    )
 
 
 def build_message_entry(
@@ -90,7 +108,25 @@ def build_message_entry(
 
 def create_server(settings: Settings) -> FastMCP:
     registry = TaskRegistry()
-    state: dict[str, Any] = {"bot": None, "responder": None}
+    auto_reply_lock = asyncio.Lock()
+    state: dict[str, Any] = {
+        "bot": None,
+        "responder": None,
+        "ctx": None,
+        "shutting_down": False,
+        "auto_reply_desired": True,
+        "disabled_reason": (
+            None if settings.decision_api_key is not None else "missing_decision_api_key"
+        ),
+        "decision_base_url": settings.decision_base_url,
+        "decision_model": settings.decision_model,
+        "decision_api_key": settings.decision_api_key,
+        "decision_api_key_source": (
+            "ram_env_vault" if settings.decision_api_key is not None else "missing"
+        ),
+        "decision_url_source": "startup_config",
+        "decision_model_source": "startup_config",
+    }
     # Best-effort delivery (NOT caller authentication): correlated sends
     # verify job + stage, send via the native reply reference, then record
     # the send conditionally (job_ref + send-eligible stage guard the
@@ -142,6 +178,114 @@ def create_server(settings: Settings) -> FastMCP:
         """FIFO worker step (authoritative body in server_ticks)."""
         return make_auto_reply_tick(settings, responder, _audit_sink)
 
+    def _effective_settings() -> Settings:
+        return settings.model_copy(
+            update={
+                "decision_base_url": state["decision_base_url"],
+                "decision_model": state["decision_model"],
+                "decision_api_key": state["decision_api_key"],
+            }
+        )
+
+    def _sync_ctx_responder() -> None:
+        ctx = state.get("ctx")
+        if isinstance(ctx, dict):
+            ctx["responder"] = state["responder"]
+
+    def _register_and_start_auto_reply_loops(responder: Responder) -> None:
+        auto_tick, auto_error = _make_auto_reply_tick(responder)
+        auto_loop = registry.register(
+            AUTO_REPLY_TASK_NAME,
+            auto_tick,
+            seconds=settings.responder_check_seconds,
+            protected=True,
+        )
+        auto_loop.error(auto_error)
+        auto_loop.clear_exception_types()
+        registry.register(
+            AUTO_RECOVERY_TASK_NAME,
+            _make_poll_tick(settings.default_channel_id),
+            seconds=settings.recovery_poll_seconds,
+            protected=True,
+        )
+        registry.start(AUTO_REPLY_TASK_NAME)
+        registry.start(AUTO_RECOVERY_TASK_NAME)
+
+    async def _stop_auto_reply_runtime() -> None:
+        errors: list[Exception] = []
+        registered = {info.name for info in registry.list_tasks()}
+        for name in (AUTO_REPLY_TASK_NAME, AUTO_RECOVERY_TASK_NAME):
+            if name in registered:
+                try:
+                    await registry.unregister(name, allow_protected=True)
+                except Exception as exc:
+                    errors.append(exc)
+        old_responder = state["responder"]
+        state["responder"] = None
+        _sync_ctx_responder()
+        if old_responder is not None:
+            try:
+                await old_responder.close()
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+    def _build_auto_reply_status() -> dict[str, Any]:
+        responder = state["responder"]
+        registered = {info.name: info for info in registry.list_tasks()}
+        auto_info = registered.get(AUTO_REPLY_TASK_NAME)
+        recovery_info = registered.get(AUTO_RECOVERY_TASK_NAME)
+        running = bool(
+            responder is not None
+            and auto_info is not None
+            and auto_info.running
+            and recovery_info is not None
+            and recovery_info.running
+        )
+        disabled_reason: str | None
+        if running:
+            disabled_reason = None
+        elif state["disabled_reason"] is not None:
+            disabled_reason = state["disabled_reason"]
+        elif responder is not None and (
+            auto_info is None
+            or not auto_info.running
+            or recovery_info is None
+            or not recovery_info.running
+        ):
+            disabled_reason = "task_stopped"
+        elif state["decision_api_key"] is None:
+            disabled_reason = "missing_decision_api_key"
+        else:
+            disabled_reason = "not_started"
+        return {
+            "mode": "full_auto_reply" if running else "tools_and_outbox",
+            "running": running,
+            "desired_enabled": state["auto_reply_desired"],
+            "disabled_reason": disabled_reason,
+            "persistence": "ram_session_only",
+            "decision_api_key": {
+                "present": state["decision_api_key"] is not None,
+                "storage": state["decision_api_key_source"],
+                "vault_key_id": "decision_api_key",
+                "vault_target": "mcp:discord",
+            },
+            "decision_base_url": state["decision_base_url"],
+            "decision_base_url_source": state["decision_url_source"],
+            "decision_model": state["decision_model"],
+            "decision_model_source": state["decision_model_source"],
+            "target_bot_id": settings.target_bot_id,
+            "default_channel_id": settings.default_channel_id,
+            "watch_channel_ids": list(settings.watch_channel_ids),
+            "tasks": {
+                AUTO_REPLY_TASK_NAME: auto_info.__dict__ if auto_info is not None else None,
+                AUTO_RECOVERY_TASK_NAME: (
+                    recovery_info.__dict__ if recovery_info is not None else None
+                ),
+            },
+        }
+
     def _correlated_deny(tool: str, args: dict[str, Any], kind: str, public: str) -> NoReturn:
         """Bounded correlated failure: fixed-kind audit, sanitized raise."""
         audit(
@@ -156,6 +300,7 @@ def create_server(settings: Settings) -> FastMCP:
     async def lifespan(app: FastMCP):  # noqa: ARG001 - FastMCP passes the app
         bot = build_bot(settings)
         state["bot"] = bot
+        state["shutting_down"] = False
         responder: Responder | None = None
 
         async def on_message(message: discord.Message) -> None:
@@ -219,15 +364,26 @@ def create_server(settings: Settings) -> FastMCP:
             # auto-reset/delete) before any capture path runs.
             with Store.open(settings.db_path):
                 pass
-            try:
-                responder = Responder(settings, bot)
-            except DecisionKeyMissingError:
+            if state["decision_api_key"] is None and _is_unpatched_real_responder():
                 responder = None
+                state["disabled_reason"] = "missing_decision_api_key"
                 print(
                     "thyca-discord-mcp: DECISION_API_KEY not set; "
                     "running in tools + outbox mode (auto-reply disabled)",
                     file=sys.stderr,
                 )
+            else:
+                try:
+                    responder = Responder(_effective_settings(), bot)
+                    state["disabled_reason"] = None
+                except DecisionKeyMissingError:
+                    responder = None
+                    state["disabled_reason"] = "missing_decision_api_key"
+                    print(
+                        "thyca-discord-mcp: DECISION_API_KEY not set; "
+                        "running in tools + outbox mode (auto-reply disabled)",
+                        file=sys.stderr,
+                    )
             state["responder"] = responder
             print(
                 "thyca-discord-mcp: MCP caller is NOT authenticated; auto "
@@ -258,56 +414,35 @@ def create_server(settings: Settings) -> FastMCP:
             await ready_task  # propagate ready-wait errors, if any
             registry.start("heartbeat")
             if responder is not None:
-                auto_tick, auto_error = _make_auto_reply_tick(responder)
-                auto_loop = registry.register(
-                    AUTO_REPLY_TASK_NAME,
-                    auto_tick,
-                    seconds=settings.responder_check_seconds,
-                    protected=True,
-                )
-                auto_loop.error(auto_error)
-                auto_loop.clear_exception_types()
-                registry.register(
-                    AUTO_RECOVERY_TASK_NAME,
-                    _make_poll_tick(settings.default_channel_id),
-                    seconds=settings.recovery_poll_seconds,
-                    protected=True,
-                )
-                registry.start(AUTO_REPLY_TASK_NAME)
-                registry.start(AUTO_RECOVERY_TASK_NAME)
-            yield {"bot": bot, "tasks": registry, "responder": responder}
+                _register_and_start_auto_reply_loops(responder)
+            ctx = {"bot": bot, "tasks": registry, "responder": state["responder"]}
+            state["ctx"] = ctx
+            yield ctx
         finally:
-            # Ordered internal cleanup (ONLY here may force protected tasks; the
-            # MCP stop tool keeps allow_protected=False): worker loop first, then
-            # recovery, then heartbeat/user polls. EVERY teardown step is
-            # independently protected (stops, worker close, bot close, gateway
-            # settle): one step's failure never skips the rest, and both state
-            # entries clear unconditionally (the bot object is discarded, so no
-            # listener removal is needed). Cleanup failures are collected: on a
-            # clean exit the first one raises,
-            # but a propagating startup/cancellation error stays the PRIMARY
-            # outcome with cleanup failures retained as secondary evidence on
-            # it (never raised, never replacing; a cancelled shutdown still
-            # presents as cancelled).
             errors: list[Exception] = []
+            state["shutting_down"] = True
             try:
-                registered = [info.name for info in registry.list_tasks()]
-                ordered = [
-                    name
-                    for name in (AUTO_REPLY_TASK_NAME, AUTO_RECOVERY_TASK_NAME)
-                    if name in registered
-                ]
-                ordered += [name for name in registered if name not in ordered]
-                for name in ordered:
-                    try:
-                        await registry.stop(name, allow_protected=True)
-                    except Exception as exc:
-                        errors.append(exc)
-                if responder is not None:
-                    try:
-                        await responder.close()
-                    except Exception as exc:
-                        errors.append(exc)
+                async with auto_reply_lock:
+                    registered = [info.name for info in registry.list_tasks()]
+                    ordered = [
+                        name
+                        for name in (AUTO_REPLY_TASK_NAME, AUTO_RECOVERY_TASK_NAME)
+                        if name in registered
+                    ]
+                    ordered += [name for name in registered if name not in ordered]
+                    for name in ordered:
+                        try:
+                            await registry.stop(name, allow_protected=True)
+                        except Exception as exc:
+                            errors.append(exc)
+                    current_responder = state["responder"]
+                    state["responder"] = None
+                    _sync_ctx_responder()
+                    if current_responder is not None:
+                        try:
+                            await current_responder.close()
+                        except Exception as exc:
+                            errors.append(exc)
             finally:
                 try:
                     try:
@@ -327,8 +462,8 @@ def create_server(settings: Settings) -> FastMCP:
                 finally:
                     state["bot"] = None
                     state["responder"] = None
+                    state["ctx"] = None
                     if errors:
-                        # 3.10-safe: sys.exception() is 3.11+ only.
                         primary = sys.exc_info()[1]
                         if primary is None:
                             raise errors[0]
@@ -391,6 +526,19 @@ def create_server(settings: Settings) -> FastMCP:
         except Exception as exc:
             _fail("list_text_channels", {}, exc)
 
+    auto_reply_startup_note = (
+        "Startup auto-reply: enabled (DECISION_API_KEY loaded in RAM from env/Vault). "
+        "Call auto_reply_status for live state or configure_auto_reply to toggle/update "
+        "URL, model, or key in RAM for this session."
+        if settings.decision_api_key is not None
+        else (
+            "Startup auto-reply: disabled (DECISION_API_KEY not set; tools + outbox mode). "
+            "Call auto_reply_status for live state, or call configure_auto_reply once with "
+            "enabled=True and decision_api_key (plus optional decision_base_url/decision_model) "
+            "to keep them in RAM for this session."
+        )
+    )
+
     register_correlated_tools(
         mcp,
         settings=settings,
@@ -400,6 +548,7 @@ def create_server(settings: Settings) -> FastMCP:
         deny_fn=_correlated_deny,
         get_responder_fn=lambda: state.get("responder"),
         identity_policy=identity_policy,
+        get_disabled_reason_fn=lambda: state.get("disabled_reason"),
     )
 
     @mcp.tool(
@@ -488,16 +637,232 @@ def create_server(settings: Settings) -> FastMCP:
         identity_policy=identity_policy,
     )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=(
+            "List background tasks with running state and loop counts. "
+            "System tasks auto-reply and auto-reply-recovery are protected and registered "
+            f"only while auto-reply is running. {auto_reply_startup_note}"
+        )
+    )
     async def list_tasks() -> str:
-        """List background tasks with running state and loop counts.
-
-        System tasks auto-reply/auto-reply-recovery are always-on and protected."""
+        """List background tasks with running state and loop counts."""
         try:
             infos = [t.__dict__ for t in registry.list_tasks()]
             return _ok("list_tasks", {}, infos)
         except Exception as exc:
             _fail("list_tasks", {}, exc)
+
+    @mcp.tool(
+        description=(
+            "Return live auto-reply status, active decision model/URL, and whether "
+            "DECISION_API_KEY is stored in RAM for this session (never returns secrets). "
+            f"{auto_reply_startup_note} {identity_policy}"
+        )
+    )
+    async def auto_reply_status() -> str:
+        """Return live auto-reply status and RAM storage metadata (no secrets)."""
+        try:
+            return _ok("auto_reply_status", {}, _build_auto_reply_status())
+        except Exception as exc:
+            _fail("auto_reply_status", {}, exc)
+
+    @mcp.tool(
+        description=(
+            "Enable/disable auto-reply or update decision API config in RAM for the rest "
+            "of this MCP session (never written to disk, state.db, or audit.jsonl; reset "
+            "on server restart). Pass decision_api_key once to store it in RAM for this "
+            f"session (defaults: url={DEFAULT_DECISION_BASE_URL}, model={DEFAULT_DECISION_MODEL}). "
+            "Redirecting a Vault-managed key to a different URL requires a replacement key; "
+            "non-loopback URLs must use https. "
+            f"{auto_reply_startup_note} {identity_policy}"
+        )
+    )
+    async def configure_auto_reply(
+        enabled: StrictBool | None = None,
+        decision_api_key: str | None = None,
+        decision_base_url: str | None = None,
+        decision_model: str | None = None,
+    ) -> str:
+        """Toggle or configure auto-reply in RAM for the current MCP session."""
+        # SECURITY: never put raw decision_api_key or unvalidated URLs in audit_args or errors.
+        audit_args: dict[str, Any] = {}
+        if decision_base_url is not None:
+            audit_args["decision_base_url_provided"] = True
+        if decision_model is not None:
+            audit_args["decision_model_provided"] = True
+        if decision_api_key is not None:
+            audit_args["decision_key_provided"] = True
+        try:
+            if enabled is not None:
+                if not isinstance(enabled, bool):
+                    raise ValueError("enabled must be a boolean")
+                audit_args["enabled"] = enabled
+            clean_url: str | None = None
+            if decision_base_url is not None:
+                if not isinstance(decision_base_url, str):
+                    raise ValueError("decision_base_url must be a URL string")
+                try:
+                    clean_url = normalize_decision_base_url(decision_base_url)
+                except ValueError as exc:
+                    raise ValueError(f"invalid decision_base_url: {exc}") from None
+                if clean_url.startswith("http://") and not is_loopback_url(clean_url):
+                    raise ValueError(
+                        "invalid decision_base_url: must use https "
+                        "(http is allowed only for loopback hosts)"
+                    )
+                audit_args["decision_base_url"] = clean_url
+            clean_model: str | None = None
+            if decision_model is not None:
+                if not isinstance(decision_model, str):
+                    raise ValueError("decision_model must be a model id string")
+                stripped = decision_model.strip()
+                if DECISION_MODEL_ID_RE.fullmatch(stripped) is None:
+                    raise ValueError(
+                        "decision_model must be a safe decision model id "
+                        f"(e.g. {DEFAULT_DECISION_MODEL} or drex-latest)"
+                    )
+                clean_model = stripped
+                audit_args["decision_model"] = clean_model
+            clean_key: SecretStr | None = None
+            if decision_api_key is not None:
+                if not isinstance(decision_api_key, str):
+                    raise ValueError("decision_api_key must be a non-empty string")
+                stripped_key = decision_api_key.strip()
+                if not stripped_key:
+                    raise ValueError("decision_api_key must be a non-empty string")
+                if contains_unresolved_vault_handle(stripped_key):
+                    raise ValueError(
+                        "decision_api_key contains an unresolved Thyca Vault handle; "
+                        "pass a resolved key or configure bots/<bot_id>/mcp.json and "
+                        "unlock the Thyca Vault"
+                    )
+                if not stripped_key.isascii() or any(
+                    ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in stripped_key
+                ):
+                    raise ValueError(
+                        "decision_api_key must be printable ASCII without whitespace "
+                        "or control characters"
+                    )
+                clean_key = SecretStr(stripped_key)
+
+            async with auto_reply_lock:
+                if state["shutting_down"]:
+                    raise RuntimeError("discord server is shutting down")
+                # SECURITY: never forward a Vault-managed key to a different runtime URL.
+                if (
+                    clean_url is not None
+                    and clean_url != state["decision_base_url"]
+                    and state["decision_api_key_source"] == "ram_env_vault"
+                    and clean_key is None
+                ):
+                    raise ValueError(
+                        "cannot redirect a Vault-managed DECISION_API_KEY to a different "
+                        "decision_base_url without providing a replacement decision_api_key"
+                    )
+
+                next_desired = (
+                    enabled if enabled is not None else state["auto_reply_desired"]
+                )
+                next_key = clean_key if clean_key is not None else state["decision_api_key"]
+                missing_real_key = next_key is None and _is_unpatched_real_responder()
+                if next_desired and not missing_real_key:
+                    _bot()
+
+                config_changed = False
+                if clean_url is not None and clean_url != state["decision_base_url"]:
+                    state["decision_base_url"] = clean_url
+                    state["decision_url_source"] = "ram_session"
+                    config_changed = True
+                elif clean_url is not None:
+                    state["decision_url_source"] = "ram_session"
+                if clean_model is not None and clean_model != state["decision_model"]:
+                    state["decision_model"] = clean_model
+                    state["decision_model_source"] = "ram_session"
+                    config_changed = True
+                elif clean_model is not None:
+                    state["decision_model_source"] = "ram_session"
+                if clean_key is not None:
+                    prev_key = state["decision_api_key"]
+                    if (
+                        prev_key is None
+                        or prev_key.get_secret_value() != clean_key.get_secret_value()
+                    ):
+                        config_changed = True
+                    state["decision_api_key"] = clean_key
+                    state["decision_api_key_source"] = "ram_session"
+
+                state["auto_reply_desired"] = next_desired
+
+                if not next_desired:
+                    try:
+                        await _stop_auto_reply_runtime()
+                    finally:
+                        state["disabled_reason"] = "disabled_by_session"
+                elif missing_real_key:
+                    registered = {info.name for info in registry.list_tasks()}
+                    if state["responder"] is not None or (
+                        AUTO_REPLY_TASK_NAME in registered
+                        or AUTO_RECOVERY_TASK_NAME in registered
+                    ):
+                        await _stop_auto_reply_runtime()
+                    state["responder"] = None
+                    state["disabled_reason"] = "missing_decision_api_key"
+                    _sync_ctx_responder()
+                else:
+                    registered = {info.name: info for info in registry.list_tasks()}
+                    auto_info = registered.get(AUTO_REPLY_TASK_NAME)
+                    recovery_info = registered.get(AUTO_RECOVERY_TASK_NAME)
+                    if (
+                        not config_changed
+                        and state["responder"] is not None
+                        and auto_info is not None
+                        and recovery_info is not None
+                    ):
+                        if not auto_info.running:
+                            registry.start(AUTO_REPLY_TASK_NAME)
+                        if not recovery_info.running:
+                            registry.start(AUTO_RECOVERY_TASK_NAME)
+                        state["disabled_reason"] = None
+                    else:
+                        if state["responder"] is not None or (
+                            AUTO_REPLY_TASK_NAME in registered
+                            or AUTO_RECOVERY_TASK_NAME in registered
+                        ):
+                            await _stop_auto_reply_runtime()
+                        if state["shutting_down"]:
+                            state["disabled_reason"] = "shutting_down"
+                            raise RuntimeError("discord server is shutting down")
+                        try:
+                            bot = _bot()
+                            new_responder = Responder(_effective_settings(), bot)
+                        except DecisionKeyMissingError:
+                            state["responder"] = None
+                            state["disabled_reason"] = "missing_decision_api_key"
+                            _sync_ctx_responder()
+                        except Exception:
+                            state["responder"] = None
+                            state["disabled_reason"] = "startup_failed"
+                            _sync_ctx_responder()
+                            raise
+                        else:
+                            state["responder"] = new_responder
+                            state["disabled_reason"] = None
+                            _sync_ctx_responder()
+                            try:
+                                _register_and_start_auto_reply_loops(new_responder)
+                            except Exception as exc:
+                                state["disabled_reason"] = "startup_failed"
+                                try:
+                                    await _stop_auto_reply_runtime()
+                                except Exception as cleanup_exc:
+                                    retained = getattr(exc, "thyca_cleanup_errors", ())
+                                    with suppress(Exception):
+                                        exc.thyca_cleanup_errors = tuple(retained) + (cleanup_exc,)
+                                raise
+
+                return _ok("configure_auto_reply", audit_args, _build_auto_reply_status())
+        except Exception as exc:
+            _fail("configure_auto_reply", audit_args, exc)
 
     @mcp.tool()
     async def start_task(name: str) -> str:
@@ -505,8 +870,15 @@ def create_server(settings: Settings) -> FastMCP:
 
         A stopped protected system task may be restarted."""
         try:
-            registry.start(name)
-            info = registry.status(name)
+            if name in (AUTO_REPLY_TASK_NAME, AUTO_RECOVERY_TASK_NAME):
+                async with auto_reply_lock:
+                    if state["shutting_down"] or state["responder"] is None:
+                        raise RuntimeError("auto-reply controller not running")
+                    registry.start(name)
+                    info = registry.status(name)
+            else:
+                registry.start(name)
+                info = registry.status(name)
             return _ok("start_task", {"name": name}, info.__dict__)
         except Exception as exc:
             _fail("start_task", {"name": name}, exc)
@@ -517,8 +889,13 @@ def create_server(settings: Settings) -> FastMCP:
 
         Protected system tasks refuse a normal stop."""
         try:
-            await registry.stop(name)
-            info = registry.status(name)
+            if name in (AUTO_REPLY_TASK_NAME, AUTO_RECOVERY_TASK_NAME):
+                async with auto_reply_lock:
+                    await registry.stop(name)
+                    info = registry.status(name)
+            else:
+                await registry.stop(name)
+                info = registry.status(name)
             return _ok("stop_task", {"name": name}, info.__dict__)
         except Exception as exc:
             _fail("stop_task", {"name": name}, exc)
@@ -583,7 +960,8 @@ def create_server(settings: Settings) -> FastMCP:
             "Pull captured Discord messages oldest-first as {entries, acked, latest}. Dedupe "
             "by message_id (realtime + poll can overlap). Process entries in seq order, then "
             "ack_outbox the highest processed seq \u2014 never ack before processing. "
-            "The auto-reply controller owns ACK for auto jobs; never ack auto work early. "
+            "When auto-reply is running (check auto_reply_status), the auto-reply controller "
+            "owns ACK for auto jobs; never ack auto work early. "
             f"{identity_policy}"
         )
     )
@@ -600,9 +978,10 @@ def create_server(settings: Settings) -> FastMCP:
     async def ack_outbox(up_to_seq: int) -> str:
         """Mark outbox entries up to up_to_seq as read. Rejects seq beyond latest.
 
-        The auto-reply controller owns ACK for auto jobs: acks beyond its
-        confirmed processed prefix are rejected, never silently clamped.
-        Double-ack at/below the current acked seq is a no-op.
+        When auto-reply is running (check auto_reply_status), the auto-reply
+        controller owns ACK for auto jobs: acks beyond its confirmed processed
+        prefix are rejected, never silently clamped. Double-ack at/below the
+        current acked seq is a no-op.
         """
         try:
             # Store.open fail-louds on a corrupt DB; the ack itself is

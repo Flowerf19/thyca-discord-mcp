@@ -43,7 +43,9 @@ EXPECTED_TOOLS = [
     "ack_outbox",
     "add_poll_task",
     "add_role",
+    "auto_reply_status",
     "ban",
+    "configure_auto_reply",
     "create_role",
     "create_text_channel",
     "create_voice_channel",
@@ -479,7 +481,7 @@ async def test_new_tool_descriptions_carry_essentials(settings):
 async def test_identity_policy_visible_in_tool_descriptions(settings):
     mcp = create_server(settings)
     descs = {t.name: t.description or "" for t in await mcp.list_tools()}
-    assert sorted(descs) == EXPECTED_TOOLS  # 31 tools: 14 v1/v4 + 17 v2/v3 admin
+    assert sorted(descs) == EXPECTED_TOOLS  # 33 tools: 16 v1/v4/runtime + 17 v2/v3 admin
     for name in ("whoami", "read_outbox", "send_message"):
         desc = descs[name]
         assert str(settings.owner_uid) in desc  # parameterized owner UID (222 in tests)
@@ -1598,3 +1600,573 @@ async def test_tools_only_mode_when_decision_api_key_missing(tmp_path, monkeypat
             with pytest.raises(ToolError, match="auto controller not running"):
                 await call_json(mcp, tool, args)
     assert "tools + outbox mode" in capsys.readouterr().err
+
+
+async def test_auto_reply_tool_descriptions_reflect_startup_key_state(tmp_path):
+    off_mcp = create_server(_make_settings(tmp_path, decision_api_key=None))
+    off_descs = {t.name: t.description or "" for t in await off_mcp.list_tools()}
+    for name in ("list_tasks", "auto_reply_status", "configure_auto_reply"):
+        assert "Startup auto-reply: disabled" in off_descs[name]
+        assert "DECISION_API_KEY not set" in off_descs[name]
+    assert str(OWNER_UID) in off_descs["auto_reply_status"]
+    assert str(OWNER_UID) in off_descs["configure_auto_reply"]
+
+    secret = "env-secret-must-never-leak-777"
+    on_mcp = create_server(_make_settings(tmp_path, decision_api_key=secret))
+    on_descs = {t.name: t.description or "" for t in await on_mcp.list_tools()}
+    for name in ("list_tasks", "auto_reply_status", "configure_auto_reply"):
+        assert "Startup auto-reply: enabled" in on_descs[name]
+        assert secret not in on_descs[name]
+
+
+async def test_auto_reply_ram_session_enable_disable_reenable_no_secret_leak(
+    tmp_path, monkeypatch
+):
+    secret = "super-secret-session-key-999"
+    settings = _make_settings(tmp_path, decision_api_key=None)
+    channel = make_text_channel(CHANNEL_ID)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    mcp = create_server(settings)
+
+    async with mcp.settings.lifespan(mcp) as ctx:
+        initial = await call_json(mcp, "auto_reply_status")
+        assert initial["mode"] == "tools_and_outbox"
+        assert initial["running"] is False
+        assert initial["disabled_reason"] == "missing_decision_api_key"
+        assert initial["persistence"] == "ram_session_only"
+        assert initial["decision_api_key"] == {
+            "present": False,
+            "storage": "missing",
+            "vault_key_id": "decision_api_key",
+            "vault_target": "mcp:discord",
+        }
+        assert initial["tasks"] == {"auto-reply": None, "auto-reply-recovery": None}
+
+        with pytest.raises(ToolError, match="DECISION_API_KEY not set"):
+            await call_json(
+                mcp,
+                "record_no_reply",
+                {"source_message_id": 801, "job_ref": "r1", "reason": "no_reply_needed"},
+            )
+
+        enabled = await call_json(
+            mcp,
+            "configure_auto_reply",
+            {
+                "enabled": True,
+                "decision_api_key": secret,
+                "decision_base_url": "https://console.nace.ai/v1/systemone",
+                "decision_model": "drex-latest",
+            },
+        )
+        assert enabled["mode"] == "full_auto_reply"
+        assert enabled["running"] is True
+        assert enabled["disabled_reason"] is None
+        assert enabled["persistence"] == "ram_session_only"
+        assert enabled["decision_api_key"]["present"] is True
+        assert enabled["decision_api_key"]["storage"] == "ram_session"
+        assert enabled["decision_base_url"] == "https://console.nace.ai"
+        assert enabled["decision_base_url_source"] == "ram_session"
+        assert enabled["decision_model"] == "drex-latest"
+        assert enabled["decision_model_source"] == "ram_session"
+        assert enabled["tasks"]["auto-reply"]["running"] is True
+        assert enabled["tasks"]["auto-reply-recovery"]["running"] is True
+        assert ctx["responder"] is not None
+        assert ctx["responder"].settings.decision_base_url == "https://console.nace.ai"
+        assert ctx["responder"].settings.decision_model == "drex-latest"
+        assert ctx["responder"].settings.decision_api_key.get_secret_value() == secret
+        assert secret not in json.dumps(enabled)
+
+        task_names = {t["name"] for t in await call_json(mcp, "list_tasks")}
+        assert task_names == {"heartbeat", "auto-reply", "auto-reply-recovery"}
+
+        disabled = await call_json(mcp, "configure_auto_reply", {"enabled": False})
+        assert disabled["mode"] == "tools_and_outbox"
+        assert disabled["running"] is False
+        assert disabled["disabled_reason"] == "disabled_by_session"
+        assert disabled["decision_api_key"]["present"] is True
+        assert disabled["decision_api_key"]["storage"] == "ram_session"
+        assert ctx["responder"] is None
+        assert {t["name"] for t in await call_json(mcp, "list_tasks")} == {"heartbeat"}
+
+        with pytest.raises(ToolError, match="disabled for this session"):
+            await call_json(
+                mcp,
+                "record_no_reply",
+                {"source_message_id": 801, "job_ref": "r1", "reason": "no_reply_needed"},
+            )
+
+        reenabled = await call_json(mcp, "configure_auto_reply", {"enabled": True})
+        assert reenabled["mode"] == "full_auto_reply"
+        assert reenabled["running"] is True
+        assert reenabled["disabled_reason"] is None
+        assert reenabled["decision_base_url"] == "https://console.nace.ai"
+        assert reenabled["decision_model"] == "drex-latest"
+        assert ctx["responder"] is not None
+        assert ctx["responder"].settings.decision_api_key.get_secret_value() == secret
+
+        status_text = json.dumps(await call_json(mcp, "auto_reply_status"))
+        assert secret not in status_text
+
+    assert secret not in settings.audit_path.read_text(encoding="utf-8")
+    assert secret.encode("utf-8") not in settings.db_path.read_bytes()
+
+
+async def test_configure_auto_reply_validation_does_not_disrupt_running_responder(
+    tmp_path, monkeypatch
+):
+    env_secret = "initial-env-secret-123"
+    settings = _make_settings(tmp_path, decision_api_key=env_secret)
+    channel = make_text_channel(CHANNEL_ID)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    mcp = create_server(settings)
+
+    async with mcp.settings.lifespan(mcp) as ctx:
+        original_responder = ctx["responder"]
+        assert original_responder is not None
+        status = await call_json(mcp, "auto_reply_status")
+        assert status["running"] is True
+        assert status["decision_api_key"]["storage"] == "ram_env_vault"
+
+        with pytest.raises(ToolError, match="unresolved Thyca Vault handle"):
+            await call_json(
+                mcp,
+                "configure_auto_reply",
+                {"decision_api_key": "{{key:decision_api_key}}"},
+            )
+        with pytest.raises(ToolError, match="non-empty string"):
+            await call_json(mcp, "configure_auto_reply", {"decision_api_key": "   "})
+        with pytest.raises(ToolError, match="invalid decision API URL"):
+            await call_json(mcp, "configure_auto_reply", {"decision_base_url": "ftp://bad.test"})
+        with pytest.raises(ToolError, match="safe decision model id"):
+            await call_json(mcp, "configure_auto_reply", {"decision_model": "bad model!"})
+
+        assert ctx["responder"] is original_responder
+        still = await call_json(mcp, "auto_reply_status")
+        assert still["running"] is True
+        assert still["decision_api_key"]["storage"] == "ram_env_vault"
+
+    audit_text = settings.audit_path.read_text(encoding="utf-8")
+    assert env_secret not in audit_text
+    assert "{{key:decision_api_key}}" not in audit_text
+
+
+async def test_configure_auto_reply_stores_url_model_before_key_and_resets_on_new_session(
+    tmp_path, monkeypatch
+):
+    settings = _make_settings(tmp_path, decision_api_key=None)
+    channel = make_text_channel(CHANNEL_ID)
+    bot1 = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot1)
+    mcp1 = create_server(settings)
+
+    closed_count = 0
+    async with mcp1.settings.lifespan(mcp1) as ctx:
+        staged = await call_json(
+            mcp1,
+            "configure_auto_reply",
+            {
+                "enabled": True,
+                "decision_base_url": "https://console.nace.ai",
+                "decision_model": "drex-latest",
+            },
+        )
+        assert staged["running"] is False
+        assert staged["disabled_reason"] == "missing_decision_api_key"
+        assert staged["decision_base_url"] == "https://console.nace.ai"
+        assert staged["decision_model"] == "drex-latest"
+
+        activated = await call_json(
+            mcp1,
+            "configure_auto_reply",
+            {"decision_api_key": "late-session-key-456"},
+        )
+        assert activated["running"] is True
+        assert activated["mode"] == "full_auto_reply"
+        assert activated["decision_base_url"] == "https://console.nace.ai"
+        assert activated["decision_model"] == "drex-latest"
+        assert ctx["responder"] is not None
+
+        orig_close = ctx["responder"].close
+
+        async def _track_close():
+            nonlocal closed_count
+            closed_count += 1
+            await orig_close()
+
+        ctx["responder"].close = _track_close
+
+    assert closed_count == 1
+
+    bot2 = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot2)
+    mcp2 = create_server(settings)
+    async with mcp2.settings.lifespan(mcp2) as ctx2:
+        fresh = await call_json(mcp2, "auto_reply_status")
+        assert ctx2["responder"] is None
+        assert fresh["running"] is False
+        assert fresh["disabled_reason"] == "missing_decision_api_key"
+        assert fresh["decision_api_key"]["present"] is False
+        assert fresh["decision_base_url"] == settings.decision_base_url
+        assert fresh["decision_model"] == settings.decision_model
+
+
+async def test_configure_auto_reply_blocks_vault_key_redirect_and_cleartext_http(
+    tmp_path, monkeypatch
+):
+    vault_secret = "VAULT_SECRET_MUST_NOT_EXFIL_999"
+    settings = _make_settings(tmp_path, decision_api_key=vault_secret)
+    channel = make_text_channel(CHANNEL_ID)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    mcp = create_server(settings)
+
+    async with mcp.settings.lifespan(mcp) as ctx:
+        original = ctx["responder"]
+        assert original is not None
+
+        with pytest.raises(ToolError, match="Vault-managed DECISION_API_KEY"):
+            await call_json(
+                mcp,
+                "configure_auto_reply",
+                {"decision_base_url": "https://attacker.evil/steal"},
+            )
+        assert ctx["responder"] is original
+        assert ctx["responder"].settings.decision_base_url == settings.decision_base_url
+
+        await call_json(mcp, "configure_auto_reply", {"enabled": False})
+        with pytest.raises(ToolError, match="Vault-managed DECISION_API_KEY"):
+            await call_json(
+                mcp,
+                "configure_auto_reply",
+                {"enabled": True, "decision_base_url": "https://attacker.evil/steal"},
+            )
+
+        with pytest.raises(ToolError, match="must use https"):
+            await call_json(
+                mcp,
+                "configure_auto_reply",
+                {
+                    "enabled": True,
+                    "decision_base_url": "http://attacker.evil/steal",
+                    "decision_api_key": "replacement-key-1",
+                },
+            )
+
+        loopback = await call_json(
+            mcp,
+            "configure_auto_reply",
+            {
+                "enabled": True,
+                "decision_base_url": "http://127.0.0.1:19999",
+                "decision_api_key": "  replacement-key-2  ",
+            },
+        )
+        assert loopback["running"] is True
+        assert loopback["decision_base_url"] == "http://127.0.0.1:19999"
+        assert loopback["decision_api_key"]["storage"] == "ram_session"
+        assert ctx["responder"].settings.decision_api_key.get_secret_value() == "replacement-key-2"
+
+    audit_records = read_audit(settings)
+    ok_config = [r for r in audit_records if r["tool"] == "configure_auto_reply" and r["ok"]]
+    assert any(r["args"].get("decision_key_provided") is True for r in ok_config)
+    audit_text = settings.audit_path.read_text(encoding="utf-8")
+    assert vault_secret not in audit_text
+    assert "replacement-key-1" not in audit_text
+    assert "replacement-key-2" not in audit_text
+
+
+async def test_configure_auto_reply_bad_url_and_key_never_leak_secrets_to_audit(
+    tmp_path, monkeypatch
+):
+    settings = _make_settings(tmp_path, decision_api_key=None)
+    channel = make_text_channel(CHANNEL_ID)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    mcp = create_server(settings)
+
+    secrets = (
+        "SECRET_USERINFO_PASS_1",
+        "SECRET_QUERY_TOKEN_2",
+        "sk-SWAPPED-KEY-AS-URL-3",
+        "bad-key-with-space SECRET_4",
+        "bad-key-non-ascii-\u00e9-SECRET_5",
+    )
+    async with mcp.settings.lifespan(mcp):
+        for bad_url in (
+            f"https://user:{secrets[0]}@console.nace.ai",
+            f"https://console.nace.ai?api_key={secrets[1]}",
+            secrets[2],
+            "https://@console.nace.ai",
+            "https://console.nace.ai:notaport",
+            "https://console.nace.ai\n/evil",
+        ):
+            with pytest.raises(ToolError, match="invalid decision_base_url"):
+                await call_json(mcp, "configure_auto_reply", {"decision_base_url": bad_url})
+
+        for bad_key in (secrets[3], secrets[4], "bad\ncontrol-key"):
+            with pytest.raises(ToolError, match="printable ASCII"):
+                await call_json(mcp, "configure_auto_reply", {"decision_api_key": bad_key})
+
+        for bad_enabled in ("off", "yes", "true", 1, 0):
+            with pytest.raises(ToolError):
+                await call_json(mcp, "configure_auto_reply", {"enabled": bad_enabled})
+
+    audit_text = settings.audit_path.read_text(encoding="utf-8")
+    for secret in secrets:
+        assert secret not in audit_text
+
+
+async def test_configure_auto_reply_staging_without_key_does_not_sweep_state_db(
+    tmp_path, monkeypatch
+):
+    from store import Store
+
+    settings = _make_settings(tmp_path, decision_api_key=None)
+    with Store.open(settings.db_path) as store:
+        entry = store.append_entry(
+            type="message",
+            channel_id=CHANNEL_ID,
+            message_id=901,
+            author_uid=OWNER_UID,
+            author_name="Owner",
+            actor_kind="owner",
+            content="in-flight",
+        )
+        store.enqueue_job(CHANNEL_ID, 901, entry["seq"])
+        store.mark_submitted(
+            CHANNEL_ID, 901, job_ref="ref-901", native_sid="march7th", pre_turn_index=0
+        )
+
+    channel = make_text_channel(CHANNEL_ID)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    mcp = create_server(settings)
+
+    async with mcp.settings.lifespan(mcp):
+        with Store.open(settings.db_path) as store:
+            assert store.get_job(CHANNEL_ID, 901)["stage"] == "submitted"
+
+        staged = await call_json(
+            mcp,
+            "configure_auto_reply",
+            {"decision_base_url": "https://console.nace.ai", "decision_model": "drex-latest"},
+        )
+        assert staged["running"] is False
+        assert staged["disabled_reason"] == "missing_decision_api_key"
+        with Store.open(settings.db_path) as store:
+            assert store.get_job(CHANNEL_ID, 901)["stage"] == "submitted"
+
+
+async def test_configure_auto_reply_disable_when_bot_not_ready_and_ack_guard_and_midflight(
+    tmp_path, monkeypatch
+):
+    from store import Store
+
+    settings = _make_settings(tmp_path, decision_api_key="session-key-1")
+    channel = make_text_channel(CHANNEL_ID)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    mcp = create_server(settings)
+
+    async with mcp.settings.lifespan(mcp) as ctx:
+        for name in ("auto-reply", "auto-reply-recovery"):
+            await ctx["tasks"].stop(name, allow_protected=True)
+
+        status_stopped = await call_json(mcp, "auto_reply_status")
+        assert status_stopped["running"] is False
+        assert status_stopped["disabled_reason"] == "task_stopped"
+
+        same_responder = ctx["responder"]
+        recovered = await call_json(mcp, "configure_auto_reply", {"enabled": True})
+        assert recovered["running"] is True
+        assert recovered["disabled_reason"] is None
+        assert ctx["responder"] is same_responder
+
+        for name in ("auto-reply", "auto-reply-recovery"):
+            await ctx["tasks"].stop(name, allow_protected=True)
+
+        with Store.open(settings.db_path) as store:
+            e1 = store.append_entry(
+                type="message",
+                channel_id=CHANNEL_ID,
+                message_id=951,
+                author_uid=OWNER_UID,
+                author_name="Owner",
+                actor_kind="owner",
+                content="submitted-job",
+            )
+            store.enqueue_job(CHANNEL_ID, 951, e1["seq"])
+            store.mark_submitted(
+                CHANNEL_ID, 951, job_ref="ref-951", native_sid="march7th", pre_turn_index=0
+            )
+            e2 = store.append_entry(
+                type="message",
+                channel_id=CHANNEL_ID,
+                message_id=952,
+                author_uid=OWNER_UID,
+                author_name="Owner",
+                actor_kind="owner",
+                content="queued-job",
+            )
+            store.enqueue_job(CHANNEL_ID, 952, e2["seq"])
+
+        with pytest.raises(ToolError, match="ack beyond safe prefix"):
+            await call_json(mcp, "ack_outbox", {"up_to_seq": e2["seq"]})
+
+        bot._ready = False
+        disabled = await call_json(mcp, "configure_auto_reply", {"enabled": False})
+        assert disabled["running"] is False
+        assert disabled["disabled_reason"] == "disabled_by_session"
+
+        with Store.open(settings.db_path) as store:
+            j1 = store.get_job(CHANNEL_ID, 951)
+            j2 = store.get_job(CHANNEL_ID, 952)
+            assert (j1["stage"], j1["fail_kind"]) == ("failed", "shutdown")
+            assert j2["stage"] == "queued"
+
+        acked = await call_json(mcp, "ack_outbox", {"up_to_seq": e2["seq"]})
+        assert acked == {"acked": e2["seq"]}
+
+
+async def test_configure_auto_reply_failure_states_and_lifespan_teardown_race(
+    tmp_path, monkeypatch
+):
+    settings = _make_settings(tmp_path, decision_api_key="env-key-race")
+    channel = make_text_channel(CHANNEL_ID)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    mcp = create_server(settings)
+
+    async with mcp.settings.lifespan(mcp) as ctx:
+        await call_json(mcp, "configure_auto_reply", {"enabled": False})
+        orig_responder_cls = __import__("server.core", fromlist=["Responder"]).Responder
+        monkeypatch.setattr(
+            "server.core.Responder",
+            lambda _s, _b: (_ for _ in ()).throw(RuntimeError("responder init boom")),
+        )
+        with pytest.raises(ToolError, match="responder init boom"):
+            await call_json(mcp, "configure_auto_reply", {"enabled": True})
+        st = await call_json(mcp, "auto_reply_status")
+        assert st["desired_enabled"] is True
+        assert st["running"] is False
+        assert st["disabled_reason"] == "startup_failed"
+        with pytest.raises(ToolError, match="startup failed"):
+            await call_json(
+                mcp,
+                "record_no_reply",
+                {"source_message_id": 801, "job_ref": "r1", "reason": "no_reply_needed"},
+            )
+        monkeypatch.setattr("server.core.Responder", orig_responder_cls)
+
+        restarted = await call_json(mcp, "configure_auto_reply", {"enabled": True})
+        assert restarted["running"] is True
+
+        in_close = asyncio.Event()
+        release_close = asyncio.Event()
+        real_close = ctx["responder"].close
+
+        async def _slow_close():
+            in_close.set()
+            await release_close.wait()
+            await real_close()
+
+        ctx["responder"].close = _slow_close
+        reconfig_task = asyncio.create_task(
+            call_json(
+                mcp,
+                "configure_auto_reply",
+                {"decision_model": "drex-latest"},
+            )
+        )
+        await in_close.wait()
+
+        release_close.set()
+        res = await reconfig_task
+        assert res["running"] is True
+
+    # Teardown race: lifespan exits while configure_auto_reply is mid-close.
+    bot2 = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot2)
+    mcp2 = create_server(settings)
+    cm = mcp2.settings.lifespan(mcp2)
+    ctx2 = await cm.__aenter__()
+    in_close2 = asyncio.Event()
+    release_close2 = asyncio.Event()
+    real_close2 = ctx2["responder"].close
+
+    async def _slow_close2():
+        in_close2.set()
+        await release_close2.wait()
+        await real_close2()
+
+    ctx2["responder"].close = _slow_close2
+    reconfig_task2 = asyncio.create_task(
+        call_json(mcp2, "configure_auto_reply", {"decision_model": "drex-latest"})
+    )
+    await in_close2.wait()
+    exit_task = asyncio.create_task(cm.__aexit__(None, None, None))
+    await asyncio.sleep(0)
+    release_close2.set()
+    with pytest.raises(ToolError, match="shutting down"):
+        await reconfig_task2
+    await exit_task
+    assert bot2.is_closed() is True
+    assert ctx2["responder"] is None
+    assert [t.name for t in ctx2["tasks"].list_tasks() if t.running] == []
+
+
+async def test_record_no_reply_rejects_when_auto_reply_disabled_mid_await(
+    tmp_path, monkeypatch
+):
+    from store import Store
+
+    settings = _make_settings(tmp_path, decision_api_key="mid-await-key")
+    in_fetch = asyncio.Event()
+    release_fetch = asyncio.Event()
+    channel = make_text_channel(CHANNEL_ID)
+    guild = FakeGuild(GUILD_ID, {CHANNEL_ID: channel})
+    channel.guild = guild
+
+    async def _slow_fetch(mid: int):
+        in_fetch.set()
+        await release_fetch.wait()
+        return FakeMessage(mid, FakeUser(OWNER_UID, "Owner"), "hello")
+
+    channel.fetch_message = _slow_fetch
+    bot = FakeBot(guild)
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    mcp = create_server(settings)
+
+    async with mcp.settings.lifespan(mcp) as ctx:
+        for name in ("auto-reply", "auto-reply-recovery"):
+            await ctx["tasks"].stop(name, allow_protected=True)
+        with Store.open(settings.db_path) as store:
+            entry = store.append_entry(
+                type="message",
+                channel_id=CHANNEL_ID,
+                message_id=971,
+                author_uid=OWNER_UID,
+                author_name="Owner",
+                actor_kind="owner",
+                content="hello",
+            )
+            store.enqueue_job(CHANNEL_ID, 971, entry["seq"])
+            store.mark_submitted(
+                CHANNEL_ID, 971, job_ref="ref-971", native_sid="march7th", pre_turn_index=0
+            )
+
+        no_reply_task = asyncio.create_task(
+            call_json(
+                mcp,
+                "record_no_reply",
+                {"source_message_id": 971, "job_ref": "ref-971", "reason": "no_reply_needed"},
+            )
+        )
+        await in_fetch.wait()
+        await call_json(mcp, "configure_auto_reply", {"enabled": False})
+        release_fetch.set()
+        with pytest.raises(ToolError, match="auto controller not running"):
+            await no_reply_task

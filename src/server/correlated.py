@@ -42,6 +42,7 @@ def register_correlated_tools(
     deny_fn: Callable[..., NoReturn],
     get_responder_fn: Callable[[], Any],
     identity_policy: str,
+    get_disabled_reason_fn: Callable[[], str | None] | None = None,
 ) -> None:
     """Register send_message/record_no_reply/read_context at the caller's position."""
     # Mention guard for every send (Phase 1 deliberate behavior fix): agent
@@ -139,11 +140,29 @@ def register_correlated_tools(
             deny_fn(tool, base_args, "validation_error", f"{tool}: invalid job_ref")
         responder = get_responder_fn()
         if responder is None:
+            reason = get_disabled_reason_fn() if get_disabled_reason_fn is not None else None
+            if reason == "missing_decision_api_key":
+                detail = (
+                    f"{tool}: auto controller not running "
+                    "(DECISION_API_KEY not set; call auto_reply_status or configure_auto_reply)"
+                )
+            elif reason == "disabled_by_session":
+                detail = (
+                    f"{tool}: auto controller not running "
+                    "(disabled for this session; call configure_auto_reply with enabled=True)"
+                )
+            elif reason == "startup_failed":
+                detail = (
+                    f"{tool}: auto controller not running "
+                    "(auto-reply startup failed; call auto_reply_status)"
+                )
+            else:
+                detail = f"{tool}: auto controller not running"
             deny_fn(
                 tool,
                 base_args,
                 "validation_error",
-                f"{tool}: auto controller not running",
+                detail,
             )
         try:
             responder.correlated_job(source_mid, job_ref, cid)
@@ -294,11 +313,11 @@ def register_correlated_tools(
     @mcp.tool(
         description=(
             "Send a message; defaults to the configured channel. Rejects out-of-guild "
-            "targets. Auto-reply: the agent calls this with the exact "
-            "source_message_id/job_ref from its task; the worker never sends itself. "
-            "If this tool returns status skipped with reason source_deleted, the "
-            "source message was deleted: stop ALL replies for that source -- no "
-            "manual/unthreaded fallback and no retries. "
+            "targets. Auto-reply (when running; check auto_reply_status or configure_auto_reply): "
+            "the agent calls this with the exact source_message_id/job_ref from its task; the "
+            "worker never sends itself. If this tool returns status skipped with reason "
+            "source_deleted, the source message was deleted: stop ALL replies for that source "
+            "-- no manual/unthreaded fallback and no retries. "
             f"{identity_policy}"
         )
     )
@@ -335,7 +354,8 @@ def register_correlated_tools(
 
     @mcp.tool(
         description=(
-            "Terminally declare NO reply for a correlated turn; defaults to the "
+            "Terminally declare NO reply for a correlated turn (requires running auto-reply "
+            "controller; check auto_reply_status or configure_auto_reply); defaults to the "
             "configured channel. Call with the exact source_message_id/job_ref from "
             "the task plus reason no_reply_needed|missing_context. Only a correlated "
             "mid-flight job with zero sends may declare; the job closes done "
@@ -379,7 +399,6 @@ def register_correlated_tools(
         # Correlation ACCEPTED: the allowlist carries channel_id +
         # source_message_id + the enum reason; job_ref never appears.
         args = {**accepted, "reason": reason}
-        responder = get_responder_fn()
         try:
             with Store.open(settings.db_path) as _store:
                 pre = _store.get_job(cid, source_message_id)
@@ -409,10 +428,11 @@ def register_correlated_tools(
             _bounded_no_reply("discord_error", "record_no_reply: source unavailable")
         except SourceDeleted:
             source_gone = True
-        # Post-await re-validation: a send may have landed during the source
-        # check (stage submitted -> sent is still eligible, but any send
-        # evidence refuses the declaration). No new await runs between this
-        # guard and the declare/skip below.
+        # Post-await re-validation: a send may have landed or auto-reply may
+        # have been disabled during the source check.
+        responder = get_responder_fn()
+        if responder is None:
+            _bounded_no_reply("validation_error", "record_no_reply: auto controller not running")
         try:
             responder.correlated_job(source_message_id, job_ref, cid)
         except asyncio.CancelledError:
@@ -467,7 +487,8 @@ def register_correlated_tools(
 
     @mcp.tool(
         description=(
-            "Read approved-channel context for a correlated turn; defaults to the "
+            "Read approved-channel context for a correlated turn (requires running auto-reply "
+            "controller; check auto_reply_status or configure_auto_reply); defaults to the "
             "configured channel. Returns up to `limit` (1..20) complete messages "
             "before the source (or before `before_message_id` when paginating "
             "backwards, never future messages). Thyca-only additional context -- "
@@ -519,7 +540,6 @@ def register_correlated_tools(
         # Correlation ACCEPTED: the allowlist carries channel_id +
         # source_message_id only (message bodies never touch the audit log).
         args = dict(accepted)
-        responder = get_responder_fn()
         try:
             bot = bot_fn()
             guild = get_scoped_guild(bot, settings.guild_id)
@@ -542,7 +562,10 @@ def register_correlated_tools(
             _bounded_ctx(_coarse_error_kind(exc), "read_context: history unavailable")
         collected.reverse()  # old->new chronological context
         # Post-await freshness: never serve context for a job that moved
-        # terminal during the fetch.
+        # terminal or after auto-reply was disabled during the fetch.
+        responder = get_responder_fn()
+        if responder is None:
+            _bounded_ctx("validation_error", "read_context: auto controller not running")
         try:
             responder.correlated_job(source_message_id, job_ref, cid)
         except asyncio.CancelledError:

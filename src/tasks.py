@@ -50,23 +50,9 @@ class TaskRegistry:
             raise RuntimeError(f"task already running: {name}")
         loop.start()
 
-    async def stop(self, name: str, *, allow_protected: bool = False) -> None:
-        """Cancel the task and wait until it finishes. Stopping an idle task is a no-op.
-
-        Protected tasks (internal v5 system loops) raise PermissionError unless
-        allow_protected=True. The check runs before any cancel, even when idle.
-        """
-        if not isinstance(allow_protected, bool):
-            raise TypeError(f"allow_protected must be bool, got {type(allow_protected).__name__}")
-        loop = self._get(name)
-        if self._protected[name] and not allow_protected:
-            raise PermissionError(f"task is protected: {name}")
+    @staticmethod
+    async def _stop_loop(loop: tasks.Loop) -> None:
         if not loop.is_running():
-            # Idle with an already-done failed task: retrieve (consume) the
-            # exception so GC never logs "Task exception was never
-            # retrieved". Never raise the stale error; the native Loop
-            # error handler already logged it. Cancelled/None/success are
-            # untouched; running-loop cancel/await behavior below unchanged.
             task = loop.get_task()
             if task is not None and task.done() and not task.cancelled():
                 task.exception()
@@ -79,16 +65,36 @@ class TaskRegistry:
             except asyncio.CancelledError:
                 pass
 
+    async def stop(self, name: str, *, allow_protected: bool = False) -> None:
+        """Cancel the task and wait until it finishes. Stopping an idle task is a no-op.
+
+        Protected tasks (internal v5 system loops) raise PermissionError unless
+        allow_protected=True. The check runs before any cancel, even when idle.
+        """
+        if not isinstance(allow_protected, bool):
+            raise TypeError(f"allow_protected must be bool, got {type(allow_protected).__name__}")
+        loop = self._get(name)
+        if self._protected[name] and not allow_protected:
+            raise PermissionError(f"task is protected: {name}")
+        await self._stop_loop(loop)
+
     async def unregister(self, name: str, *, allow_protected: bool = False) -> None:
         """Stop a task (waiting for it) and remove it from the registry.
 
         Unknown names raise KeyError; unregistering an idle task just removes it.
         Protected tasks raise PermissionError unless allow_protected=True; the
-        check (via stop) runs before any stop/removal, even when idle.
+        check runs before any removal or stop, even when idle.
         """
-        await self.stop(name, allow_protected=allow_protected)
+        if not isinstance(allow_protected, bool):
+            raise TypeError(f"allow_protected must be bool, got {type(allow_protected).__name__}")
+        loop = self._get(name)
+        if self._protected[name] and not allow_protected:
+            raise PermissionError(f"task is protected: {name}")
+        # INVARIANT: remove before awaiting cancellation so a concurrent start()
+        # cannot revive an unregistering loop into an untracked zombie task.
         del self._loops[name]
         del self._protected[name]
+        await self._stop_loop(loop)
 
     def status(self, name: str) -> TaskInfo:
         loop = self._get(name)

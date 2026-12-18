@@ -39,16 +39,20 @@ runtime.
 ## Modes
 
 - **Full Auto-Reply Mode** (`DISCORD_TOKEN` + `DECISION_API_KEY` set):
-  - Runs all 31 Discord MCP tools, realtime/poll outbox capture, `heartbeat`,
+  - Runs all 33 Discord MCP tools, realtime/poll outbox capture, `heartbeat`,
     and the `auto-reply` / `auto-reply-recovery` worker loops against Thyca
     (`THYCA_BASE_URL`, default `http://127.0.0.1:19502`, DM endpoints
     `/api/bots/<bot_id>/dm` and `/api/bots/<bot_id>/dm/turn`).
   - If Thyca's Vault is locked (`HTTP 423`), worker ticks defer/requeue safely
     until unlocked.
 - **Tools + Outbox Mode** (`DISCORD_TOKEN` set, `DECISION_API_KEY` unset/empty):
-  - Starts cleanly with all 31 MCP tools, outbox capture (`on_message`), and
+  - Starts cleanly with all 33 MCP tools, outbox capture (`on_message`), and
     `heartbeat`; `auto-reply` and `auto-reply-recovery` stay disabled with a
-    stderr notice.
+    stderr notice and are reported by `auto_reply_status`.
+  - During the session, the agent can call `configure_auto_reply` once (passing
+    `enabled=True`, `decision_api_key`, and optional `decision_base_url` /
+    `decision_model`) to keep them in RAM and run auto-reply until the MCP
+    process exits (never persisted to `state.db`, disk, or `audit.jsonl`).
 
 ## CLI & Configuration Reference
 
@@ -91,8 +95,9 @@ configure `bots/<bot_id>/mcp.json` via `tdp mcp`, and remove the old `.env`.
 
 ## What the agent can do
 
-31 MCP tools: guild inspection, messages, outbox, correlated send / no-reply,
-tasks, and admin (channels, members, roles, moderation).
+33 MCP tools: guild inspection, messages, outbox, correlated send / no-reply,
+auto-reply status / RAM session control, tasks, and admin (channels, members,
+roles, moderation).
 
 - Tool contracts: [`docs/TOOLS.md`](docs/TOOLS.md)
 - Conversation context: [`docs/CONTEXT.md`](docs/CONTEXT.md)

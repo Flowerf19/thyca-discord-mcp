@@ -389,3 +389,31 @@ async def test_idle_variants_stop_and_unregister_noop():
     await registry.stop("cancelled")
     await registry.unregister("cancelled")
     assert registry.list_tasks() == []
+
+
+async def test_unregister_removes_entry_before_await_preventing_concurrent_start():
+    in_tick = asyncio.Event()
+    in_finally = asyncio.Event()
+    release_finally = asyncio.Event()
+
+    async def slow_cancel_tick():
+        in_tick.set()
+        try:
+            await asyncio.sleep(3600.0)
+        finally:
+            in_finally.set()
+            await release_finally.wait()
+
+    registry = TaskRegistry()
+    loop = registry.register("auto-reply", slow_cancel_tick, seconds=3600.0, protected=True)
+    registry.start("auto-reply")
+    await in_tick.wait()
+
+    unreg_task = asyncio.create_task(registry.unregister("auto-reply", allow_protected=True))
+    await in_finally.wait()
+    with pytest.raises(KeyError, match="unknown task"):
+        registry.start("auto-reply")
+    release_finally.set()
+    await unreg_task
+    assert loop.is_running() is False
+    assert registry.list_tasks() == []

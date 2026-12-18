@@ -1,4 +1,4 @@
-"""Admin tools v2/v3 tests: messages/channels + members/roles (31-tool server).
+"""Admin tools v2/v3 tests: messages/channels + members/roles (33-tool server).
 
 Offline fakes only (no network, no real .env): the real installed lifespan
 runs with build_bot patched to a FakeBot and Responder parked like
@@ -1104,6 +1104,8 @@ async def test_all_new_tools_carry_identity_policy(settings):
         [
             "ack_outbox",
             "add_poll_task",
+            "auto_reply_status",
+            "configure_auto_reply",
             "guild_info",
             "list_members",
             "list_tasks",

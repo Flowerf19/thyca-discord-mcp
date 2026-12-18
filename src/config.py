@@ -5,6 +5,7 @@ injected by the parent MCP host (e.g. Thyca Vault). Project ``.env`` files are
 never read at runtime.
 """
 
+import ipaddress
 import os
 import re
 import urllib.parse
@@ -60,6 +61,22 @@ LEGACY_SECRET_ENV_KEYS = ("DISCORD_TOKEN", "DECISION_API_KEY")
 _UNRESOLVED_HANDLE_RE = re.compile(r"\{\{key:[^}]+\}\}")
 
 
+def contains_unresolved_vault_handle(value: str) -> bool:
+    """Return True when ``value`` contains an unresolved Thyca Vault handle."""
+    return bool(_UNRESOLVED_HANDLE_RE.search(value))
+
+
+def is_loopback_url(value: str) -> bool:
+    """Return True when ``value`` targets a loopback hostname."""
+    hostname = (urllib.parse.urlparse(value).hostname or "").lower()
+    if hostname in ("127.0.0.1", "localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
 def normalize_decision_base_url(value: str) -> str:
     """Normalize a user-supplied decision API URL.
 
@@ -68,30 +85,41 @@ def normalize_decision_base_url(value: str) -> str:
     - Full System One endpoint (``…/v1/systemone``) → strip back to origin
       so the SDK does not double the path.
     - Any other path (exotic / custom provider) → keep the link exactly as
-      the user sent (trailing slash dropped). Invalid URLs raise a clear error.
+      the user sent (trailing slash dropped). Invalid URLs raise a clear error
+      without echoing the raw input.
     """
     text = value.strip()
     if not text:
         raise ValueError("must be a non-empty http(s) URL")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in text):
+        raise ValueError(
+            "invalid decision API URL: must not contain whitespace or control characters"
+        )
     parsed = urllib.parse.urlparse(text)
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
         raise ValueError(
-            f"invalid decision API URL {text!r}: must be http(s) with a host "
+            "invalid decision API URL: must be http(s) with a host "
             "(e.g. https://console.nace.ai or https://console.nace.ai/v1/systemone)"
         )
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise ValueError("invalid decision API URL: must not include userinfo")
+    if parsed.params or parsed.query or parsed.fragment:
         raise ValueError(
-            f"invalid decision API URL {text!r}: must not include userinfo"
+            "invalid decision API URL: must not include params, query, or fragment"
         )
-    if parsed.query or parsed.fragment:
-        raise ValueError(
-            f"invalid decision API URL {text!r}: must not include query or fragment"
-        )
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("invalid decision API URL: must include a valid host")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("invalid decision API URL: invalid port") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("invalid decision API URL: invalid port")
     origin = f"{parsed.scheme}://{parsed.netloc}"
     path = (parsed.path or "").rstrip("/")
     if path in ("", "/v1/systemone"):
         return origin
-    # Exotic provider: keep the full user link.
     return f"{origin}{path}"
 
 

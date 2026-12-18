@@ -1,4 +1,4 @@
-# MCP tools — 31 implemented (v1 + v4 + correlated turns + v2/v3 admin)
+# MCP tools — 33 implemented (v1 + v4 + correlated/runtime auto-reply + v2/v3 admin)
 
 Scope guard (all tools): operate only on the configured `GUILD_ID`.
 Every call is audited to `audit.jsonl`. Destructive tools run without confirm
@@ -18,6 +18,8 @@ owner order > plan §8 > this file > tool description.
 | `whoami` | `uid` | uid, display_name, kind (self/owner/other) |
 | `list_members` | `limit?` (≤500) | uid/display_name/kind list |
 | `list_tasks` | — | name/interval/running/current_loop list |
+| `auto_reply_status` | — | live mode, running state, URL/model, RAM key status (no secrets) |
+| `configure_auto_reply` | `enabled?`, `decision_api_key?`, `decision_base_url?`, `decision_model?` | updates RAM session config, starts/stops auto-reply, returns live status |
 | `start_task` / `stop_task` | `name` | task status |
 
 Background: `heartbeat` loop snapshots member count every 5 min.
@@ -108,8 +110,8 @@ summarizing is the agent's job when it reads the outbox.
 
 ## Auto-reply correlation + guards (current: best-effort, no journal)
 
-The surface is 31 tools (12 v1/v4 names plus `read_context` and
-`record_no_reply` plus the 17 v2/v3 admin tools). What changes versus v4 is how
+The surface is 33 tools (12 v1/v4 names plus `read_context`, `record_no_reply`,
+`auto_reply_status`, `configure_auto_reply`, plus the 17 v2/v3 admin tools). What changes versus v4 is how
 `send_message` correlates, how `ack_outbox` guards, and which tasks are
 protected. Delivery is best-effort: no intent journal, no receipt or trace
 verification, no uncertainty holds. A crash exactly between a Discord send /
@@ -117,6 +119,27 @@ Thyca POST and its state update may rarely duplicate or drop one reply in the
 owner's private channel; ambiguous submits fail instead of blindly re-sending.
 On restart, jobs left `submitted` become `failed` (never resumed or re-POSTed)
 while `queued` jobs resume normally.
+
+### Runtime auto-reply status & RAM session control
+
+- `auto_reply_status()`: read-only live status returning `mode`
+  (`full_auto_reply` | `tools_and_outbox`), `running`, `desired_enabled`,
+  `disabled_reason`, `persistence: "ram_session_only"`, effective
+  `decision_base_url` / `decision_model` with source (`startup_config` |
+  `ram_session`), `decision_api_key` metadata (`present`, `storage`:
+  `ram_env_vault` | `ram_session` | `missing`, plus Vault hint
+  `decision_api_key` / `mcp:discord`), and `tasks` state. Never returns
+  secret values.
+- `configure_auto_reply(enabled?, decision_api_key?, decision_base_url?, decision_model?)`:
+  updates auto-reply state and/or decision API settings **in RAM for the rest
+  of the current MCP session** (never persisted to `state.db`, disk, or
+  `audit.jsonl`; reset on restart). `enabled` is `StrictBool`. Passing
+  `decision_api_key` once keeps it in RAM for subsequent enable/disable calls in
+  the same session. Unresolved `{{key:...}}` handles, non-ASCII/whitespace/control
+  chars, non-loopback `http://` URLs, and redirecting a Vault-managed key to a
+  different URL without a replacement key are rejected. Stopping auto-reply
+  unregisters `auto-reply` / `auto-reply-recovery` and closes the active
+  `Responder` cleanly (failing mid-flight jobs with `shutdown`).
 
 ### Agent-owned correlated send (worker never sends)
 
@@ -150,16 +173,18 @@ while `queued` jobs resume normally.
   the worker's confirmed processed prefix is rejected, never clamped. Never ack
   before processing.
 - `auto-reply` and `auto-reply-recovery` are protected native loops: normal
-  `stop_task` / `remove_poll_task` refuse them (internal shutdown alone may force
-  them). `heartbeat` may be stopped (v4 compat) but may never be removed.
+  `stop_task` / `remove_poll_task` refuse them (only internal shutdown and
+  `configure_auto_reply(enabled=False)` may stop/unregister them). `heartbeat`
+  may be stopped (v4 compat) but may never be removed.
   `add_poll_task` still requires intervals ≥ 30 s and refuses all three reserved
   names. Responder tick default 1.0 s, request timeout 900.0 s, recovery poll
   ≥ 30 s (default 30.0 s); control is via the existing task tools and native loop
   flags, not new CLI subcommands.
 - Startup discipline: corrupt `state.db` fails closed at open (never auto-reset,
   never auto-seed). If `DECISION_API_KEY` is unset, the server runs in
-  **tools + outbox mode** (31 tools + outbox capture + `heartbeat`, with
-  `auto-reply` and `auto-reply-recovery` disabled). Historical one-time seed note (COMPLETED:
+  **tools + outbox mode** (33 tools + outbox capture + `heartbeat`, with
+  `auto-reply` and `auto-reply-recovery` disabled until enabled via
+  `configure_auto_reply` or Vault env). Historical one-time seed note (COMPLETED:
   historical MID index at baseline ACK 21 + exactly the two authorized SKIPs,
   seq 22 / `1556471434610483303` and seq 23 / `1556471963957067780`, ACK 23)
   — do NOT rerun it, and do NOT rerun the helper dry-run (it rejects when
@@ -197,11 +222,12 @@ while `queued` jobs resume normally.
 - Reply policy only: replies use `MessageReference(fail_if_not_exists=True)`.
   No AI-history/message-body deletion.
 
-## Correlated-turn tools: `read_context` + `record_no_reply` (31 total)
+## Correlated-turn tools: `read_context` + `record_no_reply` (33 total)
 
-Current source surface is 31 tools: the 12 v1/v4 names above are preserved
-with the correlation/guards, plus the 2 correlated-turn tools below and the
-17 v2/v3 admin tools above.
+Current source surface is 33 tools: the 12 v1/v4 names above are preserved
+with the correlation/guards, plus the 2 runtime auto-reply control tools
+(`auto_reply_status`, `configure_auto_reply`), the 2 correlated-turn tools below,
+and the 17 v2/v3 admin tools above.
 Both are verified in `src/server/correlated.py` (registered from
 `src/server/core.py`'s `create_server` scope) with `StrictInt` IDs and
 `responder.correlated_job` gating over the single store;
@@ -339,4 +365,4 @@ text). `discord.Forbidden`/`NotFound` propagate as bounded errors.
   tools verified in `src/server/admin_tools.py` (registered from
   `src/server/core.py`) with offline fake-bot tests
   (happy path + refusal/error per tool, purge count-only, audit
-  metadata-only). Current source is 31 tools.
+  metadata-only). Current source is 33 tools.

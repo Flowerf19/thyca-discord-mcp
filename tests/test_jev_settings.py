@@ -70,6 +70,20 @@ def test_normalize_decision_base_url():
         normalize_decision_base_url("ftp://console.nace.ai")
     with pytest.raises(ValueError, match="invalid decision API URL|non-empty"):
         normalize_decision_base_url("not-a-url")
+    for bad in (
+        "https://@console.nace.ai",
+        "https://:@console.nace.ai",
+        "https://user:secret_pass@console.nace.ai",
+        "https://console.nace.ai?api_key=secret_q",
+        "https://console.nace.ai:notaport",
+        "https://console.nace.ai\n/evil",
+        "https://console.nace.ai/bad path",
+        "https://console.nace.ai/v1;foo=bar",
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            normalize_decision_base_url(bad)
+        assert "secret_pass" not in str(exc_info.value)
+        assert "secret_q" not in str(exc_info.value)
 
 
 def test_db_audit_collision_rejected(monkeypatch, tmp_path):
