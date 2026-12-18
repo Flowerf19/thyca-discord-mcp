@@ -508,14 +508,23 @@ def test_sdk_error_classification_bounded():
     class TypeSafeRateLimitError(Exception):
         status_code = 429
 
+    class TypeSafeAuthError(Exception):
+        status_code = 401
+
     class Boom(Exception):
         pass
 
     err = _classify_sdk_error(TypeSafeAPITimeoutError("sk-live-CANARY body"))
     assert (err.kind, err.status) == ("timeout", None)
+    assert err.unknown_billing is True
     assert "CANARY" not in str(err)
     err = _classify_sdk_error(TypeSafeRateLimitError("CANARY"))
     assert (err.kind, err.status) == ("network", 429)
+    assert err.unknown_billing is True
+    assert "CANARY" not in str(err)
+    err = _classify_sdk_error(TypeSafeAuthError("sk-live-CANARY"))
+    assert (err.kind, err.status) == ("auth", 401)
+    assert err.unknown_billing is False
     assert "CANARY" not in str(err)
     boom = Boom("CANARY")
     boom.status_code = True

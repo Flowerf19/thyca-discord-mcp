@@ -272,3 +272,23 @@ class DecisionMixin:
         """
         row = self._conn.execute(sql.DECISION_BLOCKED_COUNT).fetchone()
         return bool(row[0])
+
+    def decision_block_counts(self) -> dict[str, int]:
+        """Counts of ``pending`` and ``failed_unknown`` decision rows."""
+        pending_row = self._conn.execute(sql.DECISION_PENDING_COUNT).fetchone()
+        failed_unknown_row = self._conn.execute(sql.DECISION_FAILED_UNKNOWN_COUNT).fetchone()
+        return {
+            "pending": int(pending_row[0]) if pending_row is not None else 0,
+            "failed_unknown": int(failed_unknown_row[0]) if failed_unknown_row is not None else 0,
+        }
+
+    def clear_failed_unknown_decisions(self) -> int:
+        """Convert ``failed_unknown`` rows to ``failed_known`` to lift a stale block.
+
+        Preserves existing rows and any lower-bound token counts (filling NULL
+        usage with 0) so failed messages remain terminal and never double-bill.
+        Never touches active or crash-orphan ``pending`` rows.
+        """
+        with self._txn():
+            cur = self._conn.execute(sql.DECISION_CLEAR_FAILED_UNKNOWN, (_now_iso(),))
+            return cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0

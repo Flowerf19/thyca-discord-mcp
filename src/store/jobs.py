@@ -172,6 +172,11 @@ class JobsMixin:
         row = self._conn.execute(sql.JOB_FIRST_UNRESOLVED).fetchone()
         return None if row is None else self._job_dict(row)
 
+    def count_queued_jobs(self) -> int:
+        """Count jobs currently waiting in stage='queued'."""
+        row = self._conn.execute(sql.JOB_QUEUED_COUNT).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def processed_prefix(self, entries: list[dict[str, Any]], acked: int) -> int:
         """Highest seq whose outbox prefix is fully terminal (done/skipped/failed).
 

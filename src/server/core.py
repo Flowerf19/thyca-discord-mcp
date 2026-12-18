@@ -19,6 +19,7 @@ import json
 import math
 import sys
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from typing import Any, NoReturn
 
 import discord
@@ -176,6 +177,7 @@ def create_server(settings: Settings) -> FastMCP:
         "decision_url_source": "startup_config" if startup_url_explicit else "default",
         "decision_model_source": "startup_config" if startup_model_explicit else "default",
         "last_probe": None,
+        "last_tick": None,
     }
     # Best-effort delivery (NOT caller authentication): correlated sends
     # verify job + stage, send via the native reply reference, then record
@@ -220,13 +222,36 @@ def create_server(settings: Settings) -> FastMCP:
 
     registry.register("heartbeat", heartbeat, seconds=300.0)
 
-    def _make_poll_tick(channel_id: int) -> TickFn:
+    def _make_poll_tick(channel_id: int, *, seed_cursor_only: bool = False) -> TickFn:
         """Capture-only poll tick (authoritative body in server_ticks)."""
-        return make_poll_tick(settings, channel_id, _bot, _audit_sink)
+        return make_poll_tick(
+            settings,
+            channel_id,
+            _bot,
+            _audit_sink,
+            seed_cursor_only=seed_cursor_only,
+        )
+
+    def _record_auto_reply_tick(outcome: dict[str, Any]) -> None:
+        summary: dict[str, Any] = {"ts": datetime.now(UTC).isoformat()}
+        for key in ("status", "reason", "seq", "message_id", "safe_prefix", "acked", "latest"):
+            if key not in outcome:
+                continue
+            value = outcome[key]
+            if isinstance(value, str):
+                summary[key] = value[:80]
+            elif isinstance(value, (int, bool)):
+                summary[key] = value
+        state["last_tick"] = summary
 
     def _make_auto_reply_tick(responder: Responder) -> tuple[TickFn, ErrorFn]:
         """FIFO worker step (authoritative body in server_ticks)."""
-        return make_auto_reply_tick(settings, responder, _audit_sink)
+        return make_auto_reply_tick(
+            settings,
+            responder,
+            _audit_sink,
+            on_tick_result=_record_auto_reply_tick,
+        )
 
     def _effective_settings() -> Settings:
         return settings.model_copy(
@@ -254,7 +279,7 @@ def create_server(settings: Settings) -> FastMCP:
         auto_loop.clear_exception_types()
         registry.register(
             AUTO_RECOVERY_TASK_NAME,
-            _make_poll_tick(settings.default_channel_id),
+            _make_poll_tick(settings.default_channel_id, seed_cursor_only=True),
             seconds=settings.recovery_poll_seconds,
             protected=True,
         )
@@ -272,6 +297,7 @@ def create_server(settings: Settings) -> FastMCP:
                     errors.append(exc)
         old_responder = state["responder"]
         state["responder"] = None
+        state["last_tick"] = None
         _sync_ctx_responder()
         if old_responder is not None:
             try:
@@ -309,11 +335,27 @@ def create_server(settings: Settings) -> FastMCP:
             disabled_reason = "missing_decision_api_key"
         else:
             disabled_reason = "not_started"
+        failed_unknown_count = 0
+        pending_decision_count = 0
+        queued_jobs = 0
+        if settings.db_path.exists():
+            with Store.open(settings.db_path) as _store:
+                counts = _store.decision_block_counts()
+                failed_unknown_count = counts["failed_unknown"]
+                pending_decision_count = counts["pending"]
+                queued_jobs = _store.count_queued_jobs()
+        unknown_blocked = failed_unknown_count > 0 or pending_decision_count > 0
         return {
             "mode": "full_auto_reply" if running else "tools_and_outbox",
             "running": running,
             "desired_enabled": state["auto_reply_desired"],
             "disabled_reason": disabled_reason,
+            "unknown_blocked": unknown_blocked,
+            "blocked_reason": "unknown_blocked" if unknown_blocked else None,
+            "failed_unknown_count": failed_unknown_count,
+            "pending_decision_count": pending_decision_count,
+            "queued_jobs": queued_jobs,
+            "last_tick": dict(state["last_tick"]) if state["last_tick"] is not None else None,
             "persistence": "ram_session_only",
             "decision_api_key": {
                 "present": state["decision_api_key"] is not None,
@@ -715,8 +757,9 @@ def create_server(settings: Settings) -> FastMCP:
 
     @mcp.tool(
         description=(
-            "Return live auto-reply status, active decision model/URL, and whether "
-            "DECISION_API_KEY is stored in RAM for this session (never returns secrets). "
+            "Return live auto-reply status, active decision model/URL, queue/block state "
+            "(unknown_blocked, queued_jobs, last_tick), and whether DECISION_API_KEY is "
+            "stored in RAM for this session (never returns secrets). "
             f"{auto_reply_startup_note} {identity_policy}"
         )
     )
@@ -735,9 +778,11 @@ def create_server(settings: Settings) -> FastMCP:
             "decision_model must be explicitly configured (no silent fallback to defaults), "
             "and the server immediately runs one live probe call: if the probe fails, "
             "credentials are NOT saved, auto-reply is NOT enabled, and the error is "
-            "returned so you can report it to the user. Redirecting a Vault-managed key "
-            "to a different URL requires a replacement key; non-loopback URLs must use "
-            f"https. {auto_reply_startup_note} {identity_policy}"
+            "returned so you can report it to the user. A successful probe or "
+            "clear_unknown_block=True lifts stale failed_unknown decision blocks (preserving "
+            "cost history and live pending rows). Redirecting a Vault-managed key to a "
+            "different URL requires a replacement key; non-loopback URLs must use https. "
+            f"{auto_reply_startup_note} {identity_policy}"
         )
     )
     async def configure_auto_reply(
@@ -745,6 +790,7 @@ def create_server(settings: Settings) -> FastMCP:
         decision_api_key: str | None = None,
         decision_base_url: str | None = None,
         decision_model: str | None = None,
+        clear_unknown_block: StrictBool = False,
     ) -> str:
         """Toggle or configure auto-reply in RAM for the current MCP session."""
         # SECURITY: never put raw decision_api_key or unvalidated URLs in audit_args or errors.
@@ -756,6 +802,10 @@ def create_server(settings: Settings) -> FastMCP:
         if decision_api_key is not None:
             audit_args["decision_key_provided"] = True
         try:
+            if not isinstance(clear_unknown_block, bool):
+                raise ValueError("clear_unknown_block must be a boolean")
+            if clear_unknown_block:
+                audit_args["clear_unknown_block"] = True
             if enabled is not None:
                 if not isinstance(enabled, bool):
                     raise ValueError("enabled must be a boolean")
@@ -896,6 +946,14 @@ def create_server(settings: Settings) -> FastMCP:
                 elif config_changed:
                     state["last_probe"] = None
 
+                cleared_unknown_blocks = 0
+                if (clear_unknown_block or probe_result is not None) and settings.db_path.exists():
+                    with Store.open(settings.db_path) as _store:
+                        cleared_unknown_blocks = _store.clear_failed_unknown_decisions()
+                    if cleared_unknown_blocks > 0:
+                        state["last_tick"] = None
+                        audit_args["cleared_unknown_blocks"] = cleared_unknown_blocks
+
                 state["auto_reply_desired"] = next_desired
 
                 if not next_desired:
@@ -968,6 +1026,8 @@ def create_server(settings: Settings) -> FastMCP:
                 payload = _build_auto_reply_status()
                 if probe_result is not None:
                     payload["probe"] = dict(probe_result)
+                if clear_unknown_block or cleared_unknown_blocks > 0:
+                    payload["cleared_unknown_blocks"] = cleared_unknown_blocks
                 return _ok("configure_auto_reply", audit_args, payload)
         except Exception as exc:
             _fail("configure_auto_reply", audit_args, exc)

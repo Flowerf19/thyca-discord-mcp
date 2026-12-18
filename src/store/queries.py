@@ -87,6 +87,7 @@ JOB_FIRST_UNRESOLVED = (
 )
 JOB_SEQ_STAGES_AFTER = "SELECT seq, stage FROM jobs WHERE seq > ?;"
 JOB_MID_FLIGHT_COUNT = "SELECT COUNT(*) FROM jobs WHERE stage IN ('submitted','sent');"
+JOB_QUEUED_COUNT = "SELECT COUNT(*) FROM jobs WHERE stage='queued';"
 JOB_MARK_SUBMITTED = (
     "UPDATE jobs SET stage='submitted', job_ref=?, native_sid=?,"
     " pre_turn_index=?, updated_at=? WHERE channel_id=? AND message_id=?"
@@ -179,4 +180,18 @@ DECISION_COST_ROWS = (
 )
 DECISION_BLOCKED_COUNT = (
     "SELECT COUNT(*) FROM decision_decisions WHERE status IN ('pending','failed_unknown');"
+)
+DECISION_FAILED_UNKNOWN_COUNT = (
+    "SELECT COUNT(*) FROM decision_decisions WHERE status='failed_unknown';"
+)
+DECISION_PENDING_COUNT = (
+    "SELECT COUNT(*) FROM decision_decisions WHERE status='pending';"
+)
+DECISION_CLEAR_FAILED_UNKNOWN = (
+    "UPDATE decision_decisions"
+    " SET status='failed_known',"
+    " input_tokens=COALESCE(input_tokens, 0),"
+    " output_tokens=COALESCE(output_tokens, 0),"
+    " updated_at=?"
+    " WHERE status='failed_unknown';"
 )

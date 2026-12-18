@@ -527,3 +527,66 @@ async def test_root_registers_heartbeat_before_worker_loops(settings, monkeypatc
         assert names[0] == "heartbeat"
         assert "auto-reply" in names
         assert "auto-reply-recovery" in names
+
+
+async def test_poll_seed_cursor_only_anchors_without_backfill_and_captures_after(settings):
+    history, calls, state = make_history(
+        [
+            FakeMessage(502, FakeUser(OWNER_UID, "Owner"), "old newest"),
+            FakeMessage(501, FakeUser(OWNER_UID, "Owner"), "old earlier"),
+        ]
+    )
+    channel = make_text_channel(CHANNEL_ID, history=history)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    bot._ready = True
+    sink, audits = _audit_spy()
+    tick = make_poll_tick(settings, CHANNEL_ID, lambda: bot, sink, seed_cursor_only=True)
+
+    await tick()
+    assert calls[0] == {"limit": 1, "oldest_first": False}
+    assert get_poll_cursor(settings.db_path, CHANNEL_ID) == 502
+    assert read_entries(settings.db_path, unread_only=False)["entries"] == []
+    assert audits == []
+
+    state["messages"] = [FakeMessage(503, FakeUser(OWNER_UID, "Owner"), "new live message")]
+    await tick()
+    assert calls[1]["limit"] == 100
+    assert calls[1]["oldest_first"] is True
+    assert calls[1]["after"].id == 502
+    assert get_poll_cursor(settings.db_path, CHANNEL_ID) == 503
+    entries = read_entries(settings.db_path, unread_only=False)["entries"]
+    assert [(e["message_id"], e["content"]) for e in entries] == [(503, "new live message")]
+
+
+async def test_poll_seed_cursor_only_empty_channel_sets_zero_cursor(settings):
+    history, calls, state = make_history([])
+    channel = make_text_channel(CHANNEL_ID, history=history)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    bot._ready = True
+    sink, _audits = _audit_spy()
+    tick = make_poll_tick(settings, CHANNEL_ID, lambda: bot, sink, seed_cursor_only=True)
+
+    await tick()
+    assert get_poll_cursor(settings.db_path, CHANNEL_ID) == 0
+    assert read_entries(settings.db_path, unread_only=False)["entries"] == []
+
+    state["messages"] = [FakeMessage(601, FakeUser(OWNER_UID, "Owner"), "first ever")]
+    await tick()
+    assert calls[1]["after"].id == 0
+    entries = read_entries(settings.db_path, unread_only=False)["entries"]
+    assert [e["message_id"] for e in entries] == [601]
+
+
+async def test_auto_tick_invokes_on_tick_result_callback(settings):
+    seen: list[dict] = []
+
+    class BlockedResponder:
+        async def tick(self):
+            return {"status": "pending", "reason": "unknown_blocked"}
+
+    sink, _audits = _audit_spy()
+    tick, _on_error = make_auto_reply_tick(
+        settings, BlockedResponder(), sink, on_tick_result=seen.append
+    )
+    await tick()
+    assert seen == [{"status": "pending", "reason": "unknown_blocked"}]

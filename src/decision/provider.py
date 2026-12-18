@@ -60,7 +60,7 @@ def _classify_sdk_error(exc: BaseException) -> DecisionError:
         status = None
     lowered = name.lower()
     if "auth" in lowered or "credential" in lowered or status == 401:
-        return DecisionError("auth", status=status, detail=name)
+        return DecisionError("auth", status=status, detail=name, unknown_billing=False)
     if "timeout" in lowered:
         return DecisionError("timeout", status=status, detail=name)
     if status == 422:

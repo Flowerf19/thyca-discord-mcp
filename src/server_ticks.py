@@ -117,15 +117,19 @@ def make_poll_tick(
     channel_id: int,
     get_bot: GetBotFn,
     append_audit_fn: AppendAuditFn,
+    *,
+    seed_cursor_only: bool = False,
 ) -> TickFn:
     """Build a capture-only poll tick for one channel (no commands executed).
 
     First tick (no cursor): fetch the 20 newest messages, reverse, append
-    old->new. Later ticks: fetch up to 100 messages after the cursor via
-    native paging. The cursor advances to the max seen id only after all
-    appends succeed; on error the tick audits ok:false and returns so the
-    native loop survives, leaving the cursor for the next tick to retry.
-    Unlike realtime capture, poll keeps the bot's own messages (self).
+    old->new (or when ``seed_cursor_only=True``, anchor the cursor at the
+    latest channel message without backfilling history). Later ticks: fetch up
+    to 100 messages after the cursor via native paging. The cursor advances to
+    the max seen id only after all appends succeed; on error the tick audits
+    ok:false and returns so the native loop survives, leaving the cursor for
+    the next tick to retry. Unlike realtime capture, poll keeps the bot's own
+    messages (self).
     """
 
     async def _poll_tick() -> None:
@@ -141,6 +145,12 @@ def make_poll_tick(
             with Store.open(settings.db_path) as _store:
                 cursor = _store.get_poll_cursor(channel_id)
             if cursor is None:
+                if seed_cursor_only:
+                    latest = [m async for m in channel.history(limit=1, oldest_first=False)]
+                    anchor_id = max((m.id for m in latest), default=0)
+                    with Store.open(settings.db_path) as _store:
+                        _store.set_poll_cursor(channel_id, anchor_id)
+                    return
                 # Newest-first page of the 20 newest; reverse to append old->new.
                 # Never oldest_first=True here: that would page from channel creation.
                 collected = [m async for m in channel.history(limit=20, oldest_first=False)]
@@ -203,6 +213,8 @@ def make_auto_reply_tick(
     settings: Settings,
     responder: TickableResponder,
     append_audit_fn: AppendAuditFn,
+    *,
+    on_tick_result: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[TickFn, ErrorFn]:
     """Drive one FIFO worker step; fail the loop closed on any error.
 
@@ -218,7 +230,9 @@ def make_auto_reply_tick(
     """
 
     async def _auto_reply_tick() -> None:
-        await responder.tick()
+        outcome = await responder.tick()
+        if on_tick_result is not None and isinstance(outcome, dict):
+            on_tick_result(outcome)
 
     async def _auto_reply_error(exc: BaseException) -> None:
         kind = _coarse_error_kind(exc)

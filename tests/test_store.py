@@ -962,3 +962,63 @@ def test_ack_advances_over_mixed_done_skipped_failed(tmp_path):
         data = store.read_entries(unread_only=False)
         assert store.processed_prefix(data["entries"], 0) == 3
         assert store.ack_entries(3) == 3
+
+
+def test_decision_block_counts_and_clear_failed_unknown_preserves_pending_and_cost(tmp_path):
+    db = tmp_path / "state.db"
+    _seed_job(db, message_id=201)
+    _seed_job(db, message_id=202)
+    _seed_job(db, message_id=203)
+    with Store.open(db) as store:
+        assert store.count_queued_jobs() == 3
+        assert store.decision_block_counts() == {"pending": 0, "failed_unknown": 0}
+        assert store.clear_failed_unknown_decisions() == 0
+
+        store.insert_decision_pending(
+            7, 201, context_sha256="a" * 64, attempt_id="a1", author_uid=2, attempted_day=DAY_A
+        )
+        store.resolve_decision(7, 201, attempt_id="a1", status="failed_unknown")
+        store.insert_decision_pending(
+            7, 202, context_sha256="b" * 64, attempt_id="a2", author_uid=2, attempted_day=DAY_A
+        )
+        store.resolve_decision(
+            7,
+            202,
+            attempt_id="a2",
+            status="failed_unknown",
+            input_tokens=1_000_000,
+            output_tokens=4,
+        )
+        store.insert_decision_pending(
+            7, 203, context_sha256="c" * 64, attempt_id="a3", author_uid=2, attempted_day=DAY_A
+        )
+
+        assert store.decision_block_counts() == {"pending": 1, "failed_unknown": 2}
+        assert store.decision_unknown_blocked() is True
+        assert store.clear_failed_unknown_decisions() == 2
+
+        d1 = store.get_decision(7, 201)
+        d2 = store.get_decision(7, 202)
+        d3 = store.get_decision(7, 203)
+        assert (d1["status"], d1["input_tokens"], d1["output_tokens"]) == ("failed_known", 0, 0)
+        assert (d2["status"], d2["input_tokens"], d2["output_tokens"]) == (
+            "failed_known",
+            1_000_000,
+            4,
+        )
+        assert d3["status"] == "pending"
+        assert store.decision_cost_for_day(DAY_A) == "0.042"
+        assert store.decision_block_counts() == {"pending": 1, "failed_unknown": 0}
+        assert store.decision_unknown_blocked() is True
+
+        store.resolve_decision(
+            7,
+            203,
+            attempt_id="a3",
+            status="decided",
+            participation="observe",
+            input_tokens=0,
+            output_tokens=0,
+        )
+        assert store.decision_block_counts() == {"pending": 0, "failed_unknown": 0}
+        assert store.decision_unknown_blocked() is False

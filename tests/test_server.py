@@ -18,7 +18,9 @@ real worker elsewhere.
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import discord
@@ -2227,7 +2229,9 @@ async def test_configure_auto_reply_requires_explicit_url_and_model_before_probi
         assert st["decision_model_source"] == "default"
         assert st["requires_explicit_url_and_model"] is True
 
-        with pytest.raises(ToolError, match="decision_base_url and decision_model must be explicitly"):
+        with pytest.raises(
+            ToolError, match="decision_base_url and decision_model must be explicitly"
+        ):
             await call_json(
                 mcp,
                 "configure_auto_reply",
@@ -2265,8 +2269,8 @@ async def test_configure_auto_reply_requires_explicit_url_and_model_before_probi
 async def test_configure_auto_reply_live_system_one_probe_rejects_failures_and_activates_on_ok(
     tmp_path, monkeypatch
 ):
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     server_mode: dict[str, Any] = {"kind": "auth_401", "seen_auth": [], "seen_models": []}
 
@@ -2347,7 +2351,9 @@ async def test_configure_auto_reply_live_system_one_probe_rejects_failures_and_a
 
         async with mcp.settings.lifespan(mcp) as ctx:
             server_mode["kind"] = "auth_401"
-            with pytest.raises(ToolError, match="decision API probe failed.*kind=auth.*status=401") as exc_401:
+            with pytest.raises(
+                ToolError, match="decision API probe failed.*kind=auth.*status=401"
+            ) as exc_401:
                 await call_json(
                     mcp,
                     "configure_auto_reply",
@@ -2378,7 +2384,8 @@ async def test_configure_auto_reply_live_system_one_probe_rejects_failures_and_a
                     },
                 )
             assert ctx["responder"] is None
-            assert (await call_json(mcp, "auto_reply_status"))["decision_api_key"]["present"] is False
+            st_proto = await call_json(mcp, "auto_reply_status")
+            assert st_proto["decision_api_key"]["present"] is False
 
             with pytest.raises(ToolError, match="decision API probe failed.*kind=network"):
                 await call_json(
@@ -2436,3 +2443,227 @@ async def test_configure_auto_reply_live_system_one_probe_rejects_failures_and_a
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=3)
+
+
+async def test_auto_reply_status_exposes_unknown_blocked_and_recovery_unblocks(
+    tmp_path, monkeypatch
+):
+    from store import Store
+
+    settings = _make_settings(tmp_path, decision_api_key="env-key-blocked")
+    ts = datetime(2026, 12, 18, 5, 0, tzinfo=UTC)
+
+    def _msg(mid: int, text: str) -> FakeMessage:
+        m = FakeMessage(mid, FakeUser(OWNER_UID, "Owner"), text)
+        m.created_at = ts
+        return m
+
+    hist, _calls, hstate = make_history([_msg(1002, "old message 2"), _msg(1001, "old message 1")])
+    channel = make_text_channel(CHANNEL_ID, history=hist)
+    guild = FakeGuild(GUILD_ID, {CHANNEL_ID: channel})
+    channel.guild = guild
+    live_messages = {2002: _msg(2002, "waiting behind block")}
+
+    async def _fetch_message(mid: int):
+        return live_messages[mid]
+
+    channel.fetch_message = _fetch_message
+    bot = FakeBot(guild)
+    bot.get_user = lambda _uid: None
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+
+    probe_should_fail = {"flag": False}
+
+    async def _probe(_api_key: str, *, base_url: str, model: str) -> dict:
+        if probe_should_fail["flag"]:
+            raise RuntimeError("decision API probe failed (kind=auth status=401)")
+        return {"ok": True, "model": model, "latency_ms": 2}
+
+    monkeypatch.setattr("server.core.probe_decision_connection", _probe)
+    mcp = create_server(settings)
+
+    async with mcp.settings.lifespan(mcp) as ctx:
+        for name in ("auto-reply", "auto-reply-recovery"):
+            await ctx["tasks"].stop(name, allow_protected=True)
+
+        async def _fake_get_bot_dm(target: str) -> dict[str, str]:
+            return {"native_sid": target}
+
+        async def _fake_get_session_snapshot(_sid: str) -> dict[str, Any]:
+            return {"native_id_match": True, "running": False, "pre_max_turn_index": None}
+
+        ctx["responder"]._client.get_bot_dm = _fake_get_bot_dm
+        ctx["responder"]._client.get_session_snapshot = _fake_get_session_snapshot
+
+        # First recovery tick anchors cursor to channel tip without backfilling old history.
+        await ctx["tasks"]._loops["auto-reply-recovery"].coro()
+        assert get_poll_cursor(settings.db_path, CHANNEL_ID) == 1002
+        assert read_entries(settings.db_path, unread_only=False)["entries"] == []
+
+        # Seed a stale failed_unknown row + queued follow-up job (the real freeze scenario).
+        with Store.open(settings.db_path) as store:
+            e1 = store.append_entry(
+                type="message",
+                channel_id=CHANNEL_ID,
+                message_id=2001,
+                author_uid=OWNER_UID,
+                author_name="Owner",
+                actor_kind="owner",
+                content="first failed unknown",
+                author_is_bot=False,
+                reply_to_message_id=None,
+            )
+            store.enqueue_job(CHANNEL_ID, 2001, e1["seq"])
+            store.insert_decision_pending(
+                CHANNEL_ID,
+                2001,
+                context_sha256="a" * 64,
+                attempt_id="att-1",
+                author_uid=OWNER_UID,
+                attempted_day="2026-12-18",
+            )
+            store.resolve_decision(
+                CHANNEL_ID, 2001, attempt_id="att-1", status="failed_unknown"
+            )
+            store.mark_failed(CHANNEL_ID, 2001, kind="timeout")
+            e2 = store.append_entry(
+                type="message",
+                channel_id=CHANNEL_ID,
+                message_id=2002,
+                author_uid=OWNER_UID,
+                author_name="Owner",
+                actor_kind="owner",
+                content="waiting behind block",
+                author_is_bot=False,
+                reply_to_message_id=None,
+            )
+            store.enqueue_job(CHANNEL_ID, 2002, e2["seq"])
+
+        await ctx["tasks"]._loops["auto-reply"].coro()
+        blocked = await call_json(mcp, "auto_reply_status")
+        assert blocked["unknown_blocked"] is True
+        assert blocked["blocked_reason"] == "unknown_blocked"
+        assert blocked["failed_unknown_count"] == 1
+        assert blocked["pending_decision_count"] == 0
+        assert blocked["queued_jobs"] == 1
+        assert blocked["last_tick"]["status"] == "pending"
+        assert blocked["last_tick"]["reason"] == "unknown_blocked"
+        assert isinstance(blocked["last_tick"]["ts"], str)
+
+        # Reject non-boolean clear_unknown_block.
+        with pytest.raises(ToolError):
+            await call_json(mcp, "configure_auto_reply", {"clear_unknown_block": "yes"})
+
+        # Failed probe must NOT clear failed_unknown even when clear_unknown_block=True.
+        probe_should_fail["flag"] = True
+        with pytest.raises(ToolError, match="probe failed"):
+            await call_json(
+                mcp,
+                "configure_auto_reply",
+                {
+                    "enabled": True,
+                    "decision_base_url": "https://console.nace.ai",
+                    "decision_model": "drex-max-v2",
+                    "decision_api_key": "bad-probe-key",
+                    "clear_unknown_block": True,
+                },
+            )
+        still_blocked = await call_json(mcp, "auto_reply_status")
+        assert still_blocked["unknown_blocked"] is True
+        assert still_blocked["failed_unknown_count"] == 1
+
+        # Explicit clear_unknown_block=True lifts the stale block without rotating key.
+        cleared = await call_json(
+            mcp, "configure_auto_reply", {"clear_unknown_block": True}
+        )
+        assert cleared["cleared_unknown_blocks"] == 1
+        assert cleared["unknown_blocked"] is False
+        assert cleared["blocked_reason"] is None
+        assert cleared["failed_unknown_count"] == 0
+        assert cleared["last_tick"] is None
+
+        # Once unblocked, the waiting FIFO job immediately progresses on the next tick.
+        for name in ("auto-reply", "auto-reply-recovery"):
+            await ctx["tasks"].stop(name, allow_protected=True)
+        from decision import DecisionResult
+
+        class _ObserveAdapter:
+            async def decide(self, _state):
+                return DecisionResult(
+                    answers={
+                        "addressee": {
+                            "type": "choice",
+                            "choice": "channel",
+                            "probabilities": {"channel": 0.9},
+                        },
+                        "explicit_assistant_request": {"type": "noul", "noul": 0.1},
+                        "participation": {
+                            "type": "choice",
+                            "choice": "observe",
+                            "probabilities": {"observe": 0.9, "respond": 0.1},
+                        },
+                    },
+                    usage={"input_tokens": 100, "output_tokens": 2},
+                    model=settings.decision_model,
+                    latency_ms=5,
+                )
+
+        ctx["responder"]._decision_adapter = _ObserveAdapter()
+        await ctx["tasks"]._loops["auto-reply"].coro()
+        resumed = await call_json(mcp, "auto_reply_status")
+        assert resumed["unknown_blocked"] is False
+        assert resumed["queued_jobs"] == 0
+        assert resumed["last_tick"]["status"] == "observed"
+
+        # A successful live probe with new credentials also auto-clears failed_unknown.
+        with Store.open(settings.db_path) as store:
+            e3 = store.append_entry(
+                type="message",
+                channel_id=CHANNEL_ID,
+                message_id=2003,
+                author_uid=OWNER_UID,
+                author_name="Owner",
+                actor_kind="owner",
+                content="second failed unknown",
+                author_is_bot=False,
+                reply_to_message_id=None,
+            )
+            store.enqueue_job(CHANNEL_ID, 2003, e3["seq"])
+            store.insert_decision_pending(
+                CHANNEL_ID,
+                2003,
+                context_sha256="b" * 64,
+                attempt_id="att-2",
+                author_uid=OWNER_UID,
+                attempted_day="2026-12-18",
+            )
+            store.resolve_decision(
+                CHANNEL_ID, 2003, attempt_id="att-2", status="failed_unknown"
+            )
+            store.mark_failed(CHANNEL_ID, 2003, kind="timeout")
+
+        probe_should_fail["flag"] = False
+        auto_cleared = await call_json(
+            mcp,
+            "configure_auto_reply",
+            {
+                "enabled": True,
+                "decision_base_url": "https://console.nace.ai",
+                "decision_model": "drex-max-v2",
+                "decision_api_key": "good-probe-key",
+            },
+        )
+        assert auto_cleared["cleared_unknown_blocks"] == 1
+        assert auto_cleared["unknown_blocked"] is False
+        assert auto_cleared["failed_unknown_count"] == 0
+
+        # Subsequent recovery tick captures new messages posted after the anchor.
+        for name in ("auto-reply", "auto-reply-recovery"):
+            await ctx["tasks"].stop(name, allow_protected=True)
+        hstate["messages"] = [_msg(1003, "brand new msg")]
+        await ctx["tasks"]._loops["auto-reply-recovery"].coro()
+        assert get_poll_cursor(settings.db_path, CHANNEL_ID) == 1003
+        entries = read_entries(settings.db_path, unread_only=False)["entries"]
+        mids = [e["message_id"] for e in entries]
+        assert 1003 in mids
+        assert 1001 not in mids and 1002 not in mids
