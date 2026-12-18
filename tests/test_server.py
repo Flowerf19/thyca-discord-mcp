@@ -1608,6 +1608,9 @@ async def test_auto_reply_tool_descriptions_reflect_startup_key_state(tmp_path):
     for name in ("list_tasks", "auto_reply_status", "configure_auto_reply"):
         assert "Startup auto-reply: disabled" in off_descs[name]
         assert "DECISION_API_KEY not set" in off_descs[name]
+        assert "System One-compatible" in off_descs[name]
+        assert "search web/docs" in off_descs[name]
+        assert "live probe" in off_descs[name]
     assert str(OWNER_UID) in off_descs["auto_reply_status"]
     assert str(OWNER_UID) in off_descs["configure_auto_reply"]
 
@@ -1627,6 +1630,13 @@ async def test_auto_reply_ram_session_enable_disable_reenable_no_secret_leak(
     channel = make_text_channel(CHANNEL_ID)
     bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
     monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    probe_calls: list[tuple[str, str, str]] = []
+
+    async def _fake_probe(api_key: str, *, base_url: str, model: str) -> dict:
+        probe_calls.append((api_key, base_url, model))
+        return {"ok": True, "model": model, "latency_ms": 7}
+
+    monkeypatch.setattr("server.core.probe_decision_connection", _fake_probe)
     mcp = create_server(settings)
 
     async with mcp.settings.lifespan(mcp) as ctx:
@@ -1635,6 +1645,9 @@ async def test_auto_reply_ram_session_enable_disable_reenable_no_secret_leak(
         assert initial["running"] is False
         assert initial["disabled_reason"] == "missing_decision_api_key"
         assert initial["persistence"] == "ram_session_only"
+        assert initial["protocol"] == "system_one_v1"
+        assert initial["requires_explicit_url_and_model"] is True
+        assert initial["last_probe"] is None
         assert initial["decision_api_key"] == {
             "present": False,
             "storage": "missing",
@@ -1660,10 +1673,14 @@ async def test_auto_reply_ram_session_enable_disable_reenable_no_secret_leak(
                 "decision_model": "drex-latest",
             },
         )
+        assert probe_calls == [(secret, "https://console.nace.ai", "drex-latest")]
         assert enabled["mode"] == "full_auto_reply"
         assert enabled["running"] is True
         assert enabled["disabled_reason"] is None
         assert enabled["persistence"] == "ram_session_only"
+        assert enabled["requires_explicit_url_and_model"] is False
+        assert enabled["probe"] == {"ok": True, "model": "drex-latest", "latency_ms": 7}
+        assert enabled["last_probe"] == {"ok": True, "model": "drex-latest", "latency_ms": 7}
         assert enabled["decision_api_key"]["present"] is True
         assert enabled["decision_api_key"]["storage"] == "ram_session"
         assert enabled["decision_base_url"] == "https://console.nace.ai"
@@ -1698,6 +1715,7 @@ async def test_auto_reply_ram_session_enable_disable_reenable_no_secret_leak(
             )
 
         reenabled = await call_json(mcp, "configure_auto_reply", {"enabled": True})
+        assert len(probe_calls) == 1
         assert reenabled["mode"] == "full_auto_reply"
         assert reenabled["running"] is True
         assert reenabled["disabled_reason"] is None
@@ -1760,6 +1778,11 @@ async def test_configure_auto_reply_stores_url_model_before_key_and_resets_on_ne
     channel = make_text_channel(CHANNEL_ID)
     bot1 = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
     monkeypatch.setattr("server.core.build_bot", lambda s: bot1)
+
+    async def _fake_probe(_api_key: str, *, base_url: str, model: str) -> dict:
+        return {"ok": True, "model": model, "latency_ms": 4}
+
+    monkeypatch.setattr("server.core.probe_decision_connection", _fake_probe)
     mcp1 = create_server(settings)
 
     closed_count = 0
@@ -1821,6 +1844,11 @@ async def test_configure_auto_reply_blocks_vault_key_redirect_and_cleartext_http
     channel = make_text_channel(CHANNEL_ID)
     bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
     monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+
+    async def _fake_probe(_api_key: str, *, base_url: str, model: str) -> dict:
+        return {"ok": True, "model": model, "latency_ms": 5}
+
+    monkeypatch.setattr("server.core.probe_decision_connection", _fake_probe)
     mcp = create_server(settings)
 
     async with mcp.settings.lifespan(mcp) as ctx:
@@ -2038,6 +2066,11 @@ async def test_configure_auto_reply_failure_states_and_lifespan_teardown_race(
     channel = make_text_channel(CHANNEL_ID)
     bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
     monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+
+    async def _fake_probe(_api_key: str, *, base_url: str, model: str) -> dict:
+        return {"ok": True, "model": model, "latency_ms": 3}
+
+    monkeypatch.setattr("server.core.probe_decision_connection", _fake_probe)
     mcp = create_server(settings)
 
     async with mcp.settings.lifespan(mcp) as ctx:
@@ -2170,3 +2203,236 @@ async def test_record_no_reply_rejects_when_auto_reply_disabled_mid_await(
         release_fetch.set()
         with pytest.raises(ToolError, match="auto controller not running"):
             await no_reply_task
+
+
+async def test_configure_auto_reply_requires_explicit_url_and_model_before_probing_runtime_key(
+    tmp_path, monkeypatch
+):
+    settings = _make_settings(tmp_path, decision_api_key=None)
+    channel = make_text_channel(CHANNEL_ID)
+    bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+    monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+    probe_calls: list[tuple[str, str, str]] = []
+
+    async def _unexpected_probe(api_key: str, *, base_url: str, model: str) -> dict:
+        probe_calls.append((api_key, base_url, model))
+        return {"ok": True, "model": model, "latency_ms": 1}
+
+    monkeypatch.setattr("server.core.probe_decision_connection", _unexpected_probe)
+    mcp = create_server(settings)
+
+    async with mcp.settings.lifespan(mcp) as ctx:
+        st = await call_json(mcp, "auto_reply_status")
+        assert st["decision_base_url_source"] == "default"
+        assert st["decision_model_source"] == "default"
+        assert st["requires_explicit_url_and_model"] is True
+
+        with pytest.raises(ToolError, match="decision_base_url and decision_model must be explicitly"):
+            await call_json(
+                mcp,
+                "configure_auto_reply",
+                {"enabled": True, "decision_api_key": "raw-key-no-url-or-model"},
+            )
+        with pytest.raises(ToolError, match="decision_model must be explicitly"):
+            await call_json(
+                mcp,
+                "configure_auto_reply",
+                {
+                    "enabled": True,
+                    "decision_base_url": "https://console.nace.ai",
+                    "decision_api_key": "raw-key-no-model",
+                },
+            )
+        with pytest.raises(ToolError, match="decision_base_url must be explicitly"):
+            await call_json(
+                mcp,
+                "configure_auto_reply",
+                {
+                    "enabled": True,
+                    "decision_model": "drex-latest",
+                    "decision_api_key": "raw-key-no-url",
+                },
+            )
+        assert probe_calls == []
+        assert ctx["responder"] is None
+        after = await call_json(mcp, "auto_reply_status")
+        assert after["running"] is False
+        assert after["decision_api_key"]["present"] is False
+        assert after["decision_base_url_source"] == "default"
+        assert after["decision_model_source"] == "default"
+
+
+async def test_configure_auto_reply_live_system_one_probe_rejects_failures_and_activates_on_ok(
+    tmp_path, monkeypatch
+):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    server_mode: dict[str, Any] = {"kind": "auth_401", "seen_auth": [], "seen_models": []}
+
+    class _ProbeHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            server_mode["seen_auth"].append(self.headers.get("Authorization", ""))
+            server_mode["seen_models"].append(body.get("model"))
+            mode = server_mode["kind"]
+            if mode == "auth_401":
+                payload = json.dumps({"error": "invalid api key"}).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if mode == "openai_wrong_protocol":
+                payload = json.dumps(
+                    {"choices": [{"message": {"role": "assistant", "content": "pong"}}]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            model = str(body.get("model") or "drex-latest")
+            payload = json.dumps(
+                {
+                    "model": model,
+                    "usage": {"input_tokens": 10, "output_tokens": 3},
+                    "answers": {
+                        "addressee": {
+                            "type": "choice",
+                            "choice": "probe-assistant",
+                            "confidence": 0.95,
+                            "probabilities": {
+                                "probe-assistant": 0.95,
+                                "probe-owner": 0.02,
+                                "channel": 0.02,
+                                "unclear": 0.01,
+                            },
+                        },
+                        "explicit_assistant_request": {"type": "noul", "noul": 0.95},
+                        "participation": {
+                            "type": "choice",
+                            "choice": "respond",
+                            "confidence": 0.95,
+                            "probabilities": {"respond": 0.95, "observe": 0.05},
+                        },
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    probe_url = f"http://127.0.0.1:{httpd.server_port}"
+    bad_secret = "LIVE_BAD_SECRET_401"
+    good_secret = "LIVE_GOOD_SECRET_200"
+    try:
+        settings = _make_settings(tmp_path, decision_api_key=None)
+        channel = make_text_channel(CHANNEL_ID)
+        bot = FakeBot(FakeGuild(GUILD_ID, {CHANNEL_ID: channel}))
+        monkeypatch.setattr("server.core.build_bot", lambda s: bot)
+        mcp = create_server(settings)
+
+        async with mcp.settings.lifespan(mcp) as ctx:
+            server_mode["kind"] = "auth_401"
+            with pytest.raises(ToolError, match="decision API probe failed.*kind=auth.*status=401") as exc_401:
+                await call_json(
+                    mcp,
+                    "configure_auto_reply",
+                    {
+                        "enabled": True,
+                        "decision_base_url": probe_url,
+                        "decision_model": "drex-latest",
+                        "decision_api_key": bad_secret,
+                    },
+                )
+            assert bad_secret not in str(exc_401.value)
+            assert ctx["responder"] is None
+            st_401 = await call_json(mcp, "auto_reply_status")
+            assert st_401["running"] is False
+            assert st_401["decision_api_key"]["present"] is False
+            assert st_401["last_probe"] is None
+
+            server_mode["kind"] = "openai_wrong_protocol"
+            with pytest.raises(ToolError, match="decision API probe failed"):
+                await call_json(
+                    mcp,
+                    "configure_auto_reply",
+                    {
+                        "enabled": True,
+                        "decision_base_url": probe_url,
+                        "decision_model": "drex-latest",
+                        "decision_api_key": bad_secret,
+                    },
+                )
+            assert ctx["responder"] is None
+            assert (await call_json(mcp, "auto_reply_status"))["decision_api_key"]["present"] is False
+
+            with pytest.raises(ToolError, match="decision API probe failed.*kind=network"):
+                await call_json(
+                    mcp,
+                    "configure_auto_reply",
+                    {
+                        "enabled": True,
+                        "decision_base_url": "http://127.0.0.1:9",
+                        "decision_model": "drex-latest",
+                        "decision_api_key": bad_secret,
+                    },
+                )
+            assert ctx["responder"] is None
+
+            server_mode["kind"] = "ok"
+            activated = await call_json(
+                mcp,
+                "configure_auto_reply",
+                {
+                    "enabled": True,
+                    "decision_base_url": probe_url,
+                    "decision_model": "drex-latest",
+                    "decision_api_key": good_secret,
+                },
+            )
+            assert activated["running"] is True
+            assert activated["mode"] == "full_auto_reply"
+            assert activated["probe"]["ok"] is True
+            assert activated["probe"]["model"] == "drex-latest"
+            assert isinstance(activated["probe"]["latency_ms"], int)
+            assert activated["last_probe"] == activated["probe"]
+            assert good_secret not in json.dumps(activated)
+            working_responder = ctx["responder"]
+            assert working_responder is not None
+            assert any(good_secret in h for h in server_mode["seen_auth"])
+
+            server_mode["kind"] = "auth_401"
+            with pytest.raises(ToolError, match="decision API probe failed.*kind=auth.*status=401"):
+                await call_json(
+                    mcp,
+                    "configure_auto_reply",
+                    {
+                        "enabled": True,
+                        "decision_api_key": "SECOND_BAD_SECRET_999",
+                    },
+                )
+            assert ctx["responder"] is working_responder
+            assert ctx["responder"].settings.decision_api_key.get_secret_value() == good_secret
+
+        audit_text = settings.audit_path.read_text(encoding="utf-8")
+        assert bad_secret not in audit_text
+        assert good_secret not in audit_text
+        assert "SECOND_BAD_SECRET_999" not in audit_text
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=3)

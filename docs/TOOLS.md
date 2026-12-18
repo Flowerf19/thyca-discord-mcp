@@ -124,22 +124,30 @@ while `queued` jobs resume normally.
 
 - `auto_reply_status()`: read-only live status returning `mode`
   (`full_auto_reply` | `tools_and_outbox`), `running`, `desired_enabled`,
-  `disabled_reason`, `persistence: "ram_session_only"`, effective
+  `disabled_reason`, `persistence: "ram_session_only"`, `protocol: "system_one_v1"`,
+  `requires_explicit_url_and_model`, `last_probe`, effective
   `decision_base_url` / `decision_model` with source (`startup_config` |
-  `ram_session`), `decision_api_key` metadata (`present`, `storage`:
+  `ram_session` | `default`), `decision_api_key` metadata (`present`, `storage`:
   `ram_env_vault` | `ram_session` | `missing`, plus Vault hint
   `decision_api_key` / `mcp:discord`), and `tasks` state. Never returns
   secret values.
 - `configure_auto_reply(enabled?, decision_api_key?, decision_base_url?, decision_model?)`:
   updates auto-reply state and/or decision API settings **in RAM for the rest
   of the current MCP session** (never persisted to `state.db`, disk, or
-  `audit.jsonl`; reset on restart). `enabled` is `StrictBool`. Passing
-  `decision_api_key` once keeps it in RAM for subsequent enable/disable calls in
-  the same session. Unresolved `{{key:...}}` handles, non-ASCII/whitespace/control
-  chars, non-loopback `http://` URLs, and redirecting a Vault-managed key to a
-  different URL without a replacement key are rejected. Stopping auto-reply
-  unregisters `auto-reply` / `auto-reply-recovery` and closes the active
-  `Responder` cleanly (failing mid-flight jobs with `shutdown`).
+  `audit.jsonl`; reset on restart). Requires a System One-compatible endpoint
+  (`/v1/systemone` via `typesafe-sdk`). `enabled` is `StrictBool`. When
+  supplying a runtime key, both `decision_base_url` and `decision_model` must
+  be explicitly configured (no silent fallback to default URL/model), and the
+  server immediately runs **one zero-retry live probe** against the target
+  endpoint: if the probe fails, credentials are not saved, existing state is
+  left untouched, and the bounded error is returned so the agent can report it
+  to the user. Passing a verified `decision_api_key` once keeps it in RAM for
+  subsequent enable/disable calls in the same session. Unresolved
+  `{{key:...}}` handles, non-ASCII/whitespace/control chars, non-loopback
+  `http://` URLs, and redirecting a Vault-managed key to a different URL
+  without a replacement key are rejected. Stopping auto-reply unregisters
+  `auto-reply` / `auto-reply-recovery` and closes the active `Responder`
+  cleanly (failing mid-flight jobs with `shutdown`).
 
 ### Agent-owned correlated send (worker never sends)
 

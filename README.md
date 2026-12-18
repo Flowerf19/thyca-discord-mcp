@@ -49,10 +49,13 @@ runtime.
   - Starts cleanly with all 33 MCP tools, outbox capture (`on_message`), and
     `heartbeat`; `auto-reply` and `auto-reply-recovery` stay disabled with a
     stderr notice and are reported by `auto_reply_status`.
-  - During the session, the agent can call `configure_auto_reply` once (passing
-    `enabled=True`, `decision_api_key`, and optional `decision_base_url` /
-    `decision_model`) to keep them in RAM and run auto-reply until the MCP
-    process exits (never persisted to `state.db`, disk, or `audit.jsonl`).
+  - During the session, the agent must first confirm the System One-compatible
+    provider URL and model with the user (searching docs/web if unsure), then
+    call `configure_auto_reply` with `enabled=True`, `decision_base_url`,
+    `decision_model`, and `decision_api_key`. The server immediately runs one
+    live System One probe before saving the config in RAM or starting auto-reply
+    (never persisted to `state.db`, disk, or `audit.jsonl`; if the probe fails,
+    the error is returned and auto-reply stays off).
 
 ## CLI & Configuration Reference
 

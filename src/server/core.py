@@ -28,13 +28,13 @@ from pydantic import SecretStr, StrictBool
 from audit import append_audit
 from bot import build_bot, get_scoped_guild, resolve_display_name
 from config import (
-    DEFAULT_DECISION_BASE_URL,
     DEFAULT_DECISION_MODEL,
     Settings,
     contains_unresolved_vault_handle,
     is_loopback_url,
     normalize_decision_base_url,
 )
+from decision import DecisionAdapter, DecisionError
 from decision.types import DECISION_MODEL_ID_RE
 from identity import ActorKind, classify_actor
 from responder import DecisionKeyMissingError, Responder
@@ -48,6 +48,52 @@ from tasks import AUTO_RECOVERY_TASK_NAME, AUTO_REPLY_TASK_NAME, TaskRegistry, T
 MIN_POLL_SECONDS = 30.0
 _REAL_RESPONDER = Responder
 _REAL_RESPONDER_INIT = Responder.__init__
+_PROBE_CONVERSATION_STATE: dict[str, Any] = {
+    "assistant_uid": "probe-assistant",
+    "owner_uid": "probe-owner",
+    "participants": [
+        {"uid": "probe-assistant", "display_name": "Assistant"},
+        {"uid": "probe-owner", "display_name": "Owner"},
+    ],
+    "messages": [
+        {
+            "id": "probe-1",
+            "sender_uid": "probe-owner",
+            "text": "ping",
+        }
+    ],
+    "new_message_id": "probe-1",
+}
+
+
+async def probe_decision_connection(
+    api_key: str,
+    *,
+    base_url: str,
+    model: str,
+) -> dict[str, Any]:
+    """Run one zero-retry live probe against the configured System One decision API."""
+    adapter = DecisionAdapter(api_key=api_key, base_url=base_url, model=model)
+    try:
+        result = await adapter.decide(_PROBE_CONVERSATION_STATE)
+    except DecisionError as exc:
+        parts = [f"kind={exc.kind}"]
+        if exc.status is not None:
+            parts.append(f"status={exc.status}")
+        if exc.detail:
+            safe_detail = exc.detail.replace(api_key, "[REDACTED]") if api_key else exc.detail
+            parts.append(f"detail={safe_detail}")
+        summary = " ".join(parts)
+        raise RuntimeError(
+            f"decision API probe failed ({summary}) for url={base_url} model={model} — "
+            "auto-reply was NOT enabled and credentials were NOT saved; report this error "
+            "to the user and verify the System One-compatible provider URL, model ID, and API key"
+        ) from None
+    return {
+        "ok": True,
+        "model": result.model,
+        "latency_ms": result.latency_ms,
+    }
 
 
 def _is_unpatched_real_responder() -> bool:
@@ -109,6 +155,9 @@ def build_message_entry(
 def create_server(settings: Settings) -> FastMCP:
     registry = TaskRegistry()
     auto_reply_lock = asyncio.Lock()
+    startup_has_key = settings.decision_api_key is not None
+    startup_url_explicit = startup_has_key or "decision_base_url" in settings.model_fields_set
+    startup_model_explicit = startup_has_key or "decision_model" in settings.model_fields_set
     state: dict[str, Any] = {
         "bot": None,
         "responder": None,
@@ -116,16 +165,17 @@ def create_server(settings: Settings) -> FastMCP:
         "shutting_down": False,
         "auto_reply_desired": True,
         "disabled_reason": (
-            None if settings.decision_api_key is not None else "missing_decision_api_key"
+            None if startup_has_key else "missing_decision_api_key"
         ),
         "decision_base_url": settings.decision_base_url,
         "decision_model": settings.decision_model,
         "decision_api_key": settings.decision_api_key,
         "decision_api_key_source": (
-            "ram_env_vault" if settings.decision_api_key is not None else "missing"
+            "ram_env_vault" if startup_has_key else "missing"
         ),
-        "decision_url_source": "startup_config",
-        "decision_model_source": "startup_config",
+        "decision_url_source": "startup_config" if startup_url_explicit else "default",
+        "decision_model_source": "startup_config" if startup_model_explicit else "default",
+        "last_probe": None,
     }
     # Best-effort delivery (NOT caller authentication): correlated sends
     # verify job + stage, send via the native reply reference, then record
@@ -275,6 +325,12 @@ def create_server(settings: Settings) -> FastMCP:
             "decision_base_url_source": state["decision_url_source"],
             "decision_model": state["decision_model"],
             "decision_model_source": state["decision_model_source"],
+            "protocol": "system_one_v1",
+            "requires_explicit_url_and_model": bool(
+                state["decision_url_source"] == "default"
+                or state["decision_model_source"] == "default"
+            ),
+            "last_probe": dict(state["last_probe"]) if state["last_probe"] is not None else None,
             "target_bot_id": settings.target_bot_id,
             "default_channel_id": settings.default_channel_id,
             "watch_channel_ids": list(settings.watch_channel_ids),
@@ -529,13 +585,18 @@ def create_server(settings: Settings) -> FastMCP:
     auto_reply_startup_note = (
         "Startup auto-reply: enabled (DECISION_API_KEY loaded in RAM from env/Vault). "
         "Call auto_reply_status for live state or configure_auto_reply to toggle/update "
-        "URL, model, or key in RAM for this session."
+        "URL, model, or key in RAM for this session (changes are verified with one live "
+        "System One probe before activating)."
         if settings.decision_api_key is not None
         else (
             "Startup auto-reply: disabled (DECISION_API_KEY not set; tools + outbox mode). "
-            "Call auto_reply_status for live state, or call configure_auto_reply once with "
-            "enabled=True and decision_api_key (plus optional decision_base_url/decision_model) "
-            "to keep them in RAM for this session."
+            "Auto-reply requires a System One-compatible decision API (/v1/systemone via "
+            "typesafe-sdk; not OpenAI chat completions). Before asking the user for an API key "
+            "or calling configure_auto_reply, ask the user which System One-compatible provider "
+            "and model they want, search web/docs to verify the exact base URL and model ID if "
+            "unsure, confirm with the user, then pass decision_base_url, decision_model, and "
+            "decision_api_key together. configure_auto_reply runs one live probe immediately and "
+            "rejects the config without enabling auto-reply if the probe fails."
         )
     )
 
@@ -670,11 +731,13 @@ def create_server(settings: Settings) -> FastMCP:
         description=(
             "Enable/disable auto-reply or update decision API config in RAM for the rest "
             "of this MCP session (never written to disk, state.db, or audit.jsonl; reset "
-            "on server restart). Pass decision_api_key once to store it in RAM for this "
-            f"session (defaults: url={DEFAULT_DECISION_BASE_URL}, model={DEFAULT_DECISION_MODEL}). "
-            "Redirecting a Vault-managed key to a different URL requires a replacement key; "
-            "non-loopback URLs must use https. "
-            f"{auto_reply_startup_note} {identity_policy}"
+            "on server restart). When supplying a runtime key, both decision_base_url and "
+            "decision_model must be explicitly configured (no silent fallback to defaults), "
+            "and the server immediately runs one live probe call: if the probe fails, "
+            "credentials are NOT saved, auto-reply is NOT enabled, and the error is "
+            "returned so you can report it to the user. Redirecting a Vault-managed key "
+            "to a different URL requires a replacement key; non-loopback URLs must use "
+            f"https. {auto_reply_startup_note} {identity_policy}"
         )
     )
     async def configure_auto_reply(
@@ -763,33 +826,75 @@ def create_server(settings: Settings) -> FastMCP:
                 next_desired = (
                     enabled if enabled is not None else state["auto_reply_desired"]
                 )
+                next_url = clean_url if clean_url is not None else state["decision_base_url"]
+                next_url_source = (
+                    "ram_session" if clean_url is not None else state["decision_url_source"]
+                )
+                next_model = clean_model if clean_model is not None else state["decision_model"]
+                next_model_source = (
+                    "ram_session" if clean_model is not None else state["decision_model_source"]
+                )
                 next_key = clean_key if clean_key is not None else state["decision_api_key"]
+                next_key_source = (
+                    "ram_session" if clean_key is not None else state["decision_api_key_source"]
+                )
+
+                if (clean_key is not None or (next_desired and next_key is not None)) and (
+                    next_url_source == "default" or next_model_source == "default"
+                ):
+                    missing_fields: list[str] = []
+                    if next_url_source == "default":
+                        missing_fields.append("decision_base_url")
+                    if next_model_source == "default":
+                        missing_fields.append("decision_model")
+                    raise ValueError(
+                        f"{' and '.join(missing_fields)} must be explicitly configured before "
+                        "testing or enabling a runtime decision_api_key; ask the user which "
+                        "System One-compatible provider and model they want, search docs/web "
+                        "if unsure, then pass decision_base_url, decision_model, and "
+                        "decision_api_key together"
+                    )
+
                 missing_real_key = next_key is None and _is_unpatched_real_responder()
                 if next_desired and not missing_real_key:
                     _bot()
 
-                config_changed = False
-                if clean_url is not None and clean_url != state["decision_base_url"]:
-                    state["decision_base_url"] = clean_url
-                    state["decision_url_source"] = "ram_session"
-                    config_changed = True
-                elif clean_url is not None:
-                    state["decision_url_source"] = "ram_session"
-                if clean_model is not None and clean_model != state["decision_model"]:
-                    state["decision_model"] = clean_model
-                    state["decision_model_source"] = "ram_session"
-                    config_changed = True
-                elif clean_model is not None:
-                    state["decision_model_source"] = "ram_session"
-                if clean_key is not None:
-                    prev_key = state["decision_api_key"]
-                    if (
-                        prev_key is None
-                        or prev_key.get_secret_value() != clean_key.get_secret_value()
-                    ):
-                        config_changed = True
-                    state["decision_api_key"] = clean_key
-                    state["decision_api_key_source"] = "ram_session"
+                prev_key = state["decision_api_key"]
+                key_changed = clean_key is not None and (
+                    prev_key is None
+                    or prev_key.get_secret_value() != clean_key.get_secret_value()
+                )
+                config_changed = (
+                    next_url != state["decision_base_url"]
+                    or next_model != state["decision_model"]
+                    or key_changed
+                )
+
+                probe_result: dict[str, Any] | None = None
+                should_probe = (
+                    next_key is not None
+                    and (config_changed or (clean_key is not None and state["last_probe"] is None))
+                    and (next_desired or clean_key is not None)
+                )
+                if should_probe:
+                    probe_result = await probe_decision_connection(
+                        next_key.get_secret_value(),
+                        base_url=next_url,
+                        model=next_model,
+                    )
+                    if state["shutting_down"]:
+                        raise RuntimeError("discord server is shutting down")
+
+                state["decision_base_url"] = next_url
+                state["decision_url_source"] = next_url_source
+                state["decision_model"] = next_model
+                state["decision_model_source"] = next_model_source
+                state["decision_api_key"] = next_key
+                state["decision_api_key_source"] = next_key_source
+                if probe_result is not None:
+                    state["last_probe"] = probe_result
+                elif config_changed:
+                    state["last_probe"] = None
 
                 state["auto_reply_desired"] = next_desired
 
@@ -860,7 +965,10 @@ def create_server(settings: Settings) -> FastMCP:
                                         exc.thyca_cleanup_errors = tuple(retained) + (cleanup_exc,)
                                 raise
 
-                return _ok("configure_auto_reply", audit_args, _build_auto_reply_status())
+                payload = _build_auto_reply_status()
+                if probe_result is not None:
+                    payload["probe"] = dict(probe_result)
+                return _ok("configure_auto_reply", audit_args, payload)
         except Exception as exc:
             _fail("configure_auto_reply", audit_args, exc)
 
